@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>PacketForward 配置</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="wrap">
+    <header class="head">
+      <h1>PacketForward</h1>
+      <p class="sub">明文 msgpack 旁路转发 · 配置</p>
+    </header>
+
+    <!-- 平台/宿主能力 -->
+    <section class="card" id="platform-card">
+      <div class="row">
+        <span class="label">Root 管理器</span>
+        <span class="value" id="platform">待判定…</span>
+      </div>
+      <div class="row">
+        <span class="label">JS Bridge</span>
+        <span class="value" id="bridge">检测中…</span>
+      </div>
+      <div class="row">
+        <span class="label">后端脚本</span>
+        <span class="value" id="backend">检测中…</span>
+      </div>
+    </section>
+
+    <!-- 状态机 -->
+    <section class="card" id="state-card">
+      <div class="row">
+        <span class="label">状态</span>
+        <span class="badge" id="state">—</span>
+      </div>
+      <p class="hint" id="state-detail"></p>
+    </section>
+
+    <!-- 阻断 / 错误 -->
+    <section class="card alert hidden" id="blocked-card">
+      <strong>配置被遮蔽（Blocked）</strong>
+      <p>检测到优先级更高的配置文件：</p>
+      <code class="mono">/data/data/com.bilibili.umamusu/files/pf.json</code>
+      <p id="blocked-url" class="hint"></p>
+      <p class="hint">该文件会使本页保存的配置<strong>不生效</strong>。本页不会删除它，请自行确认后移走或修改。</p>
+    </section>
+
+    <section class="card alert hidden" id="error-card">
+      <strong>错误</strong>
+      <p class="mono" id="error-text"></p>
+    </section>
+
+    <!-- 配置表单 -->
+    <section class="card">
+      <label class="field">
+        <span class="label">接收端 IPv4</span>
+        <input id="ip" type="text" inputmode="decimal" autocomplete="off" spellcheck="false"
+               placeholder="192.168.1.10" maxlength="15">
+      </label>
+      <label class="field">
+        <span class="label">端口</span>
+        <input id="port" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"
+               placeholder="4693" maxlength="5">
+      </label>
+      <div class="row">
+        <span class="label">目标地址</span>
+        <span class="value mono" id="preview">—</span>
+      </div>
+      <p class="hint">仅支持 <code>http://</code>（本模块不做 TLS）。保存后需<strong>重启游戏</strong>才会被读取。</p>
+
+      <div class="actions">
+        <button id="save" class="primary" type="button">保存配置</button>
+        <button id="reset" class="ghost" type="button">恢复默认</button>
+      </div>
+      <p class="mono small" id="out"></p>
+    </section>
+
+    <!-- 状态含义 -->
+    <section class="card">
+      <details>
+        <summary>状态含义与刷新</summary>
+        <ul class="legend">
+          <li><b>Saved</b> — canonical 配置已写入并回读一致。</li>
+          <li><b>Mirrored</b> — 游戏可读镜像已写入并回读一致。</li>
+          <li><b>Pending restart</b> — 已保存，但还没有证据表明游戏进程读取了新配置。</li>
+          <li><b>Active</b> — <code>pf.log</code> 中出现了本次保存之后的启动记录，且地址完全匹配。</li>
+          <li><b>Protection degraded</b> — Hook 已安装，但目标页权限恢复失败或未通过回读校验；模块已关闭转发（<code>protection=degraded</code>）。</li>
+          <li><b>Forwarding verified</b> — 该次启动之后出现成功投递统计（<code>sent&gt;0</code>）。</li>
+          <li><b>Blocked</b> — 存在更高优先级配置，或地址无法通过模块闸门。</li>
+          <li><b>Error</b> — 解析/写入/校验失败。</li>
+        </ul>
+        <p class="hint">保存成功 ≠ 已生效。请先保存，然后重启游戏，再点“刷新状态”。</p>
+        <div class="actions"><button id="refresh" class="ghost" type="button">刷新状态</button></div>
+      </details>
+    </section>
+
+    <footer class="foot">
+      <span class="mono small" id="ver">pf_ura_forward</span>
+    </footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

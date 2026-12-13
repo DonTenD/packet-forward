@@ -1,0 +1,6 @@
+id=pf_ura_forward
+name=PacketForward - Zygisk
+version=0.1.4
+versionCode=5
+author=local
+description=Minimal read-only bypass forwarder: Gallop.HttpHelper plaintext msgpack -> packetNotifier. No companion, no dex, no Java hooks.
