@@ -389,5 +389,7 @@ ZIP 根目录应为模块布局：`module.prop`、`service.sh`、`backend.sh`、
 | x86_64 loader | 85,152 B / `be907f2338e51ee58d289f556c3f9409ddb8fc55774d13e4bd08501212a3236f` |
 | 回滚目标 | `pf-0.1.3.zip`，128,251 B / `2a1b0a1002c7ea611cb86e1501351619bfb34657f13038acdc0ba05be91920de` |
 
-> **Release 状态**：GitHub Release **尚未创建**（发布流程待执行）。发布后，附件应为 `pf-0.1.4.zip`，请用上表完整 SHA-256 校验下载物。  
+> **Release 状态**：v0.1.4 的 **Draft Release 已创建**（Private，尚未正式公开发布）。
+> 稳定 Release 页面：<https://github.com/DonTenD/packet-forward/releases/tag/v0.1.4>
+> 正式发布后，可从该页面下载 `pf-0.1.4.zip`（128,251 B），并用上表完整 SHA-256 校验。
 > 不要用版本号或文件大小作为唯一身份；同一版本可能存在多个不同哈希的历史 ZIP。
