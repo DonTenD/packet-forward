@@ -47,11 +47,12 @@ bool hook_decode_b(uintptr_t from, uint32_t insn, uintptr_t* out);
 
 struct HookInfo {
     uint32_t patch_bytes = 0;    // 实际写入的代码字节数（应为 4）
-    uint32_t pages_touched = 0;  // 被 mprotect 修改过的页数（应为 1）
+    uint32_t pages_touched = 0;  // 被加过写权限的页数（恒 1；XOM 临时加读不计入）
     bool restore_ok = false;     // 目标页是否成功还原为原始权限
     int32_t tramp_delta_kb = 0;  // stub/trampoline 页相对目标的距离（KB）
     char err[96] = {0};
 };
+// 最近一次 hook_install 的结果。**不是**线程安全的：安装由单线程顺序执行（既有契约）。
 const HookInfo& hook_last_info();
 
 // arm64 原子入口补丁：
@@ -59,7 +60,8 @@ const HookInfo& hook_last_info();
 //   stub = ldr x16,#8; br x16; <hook>；
 //   trampoline = 原 4 条指令 + **单条 `B target+16`**（H-02 修复：不再用 ldr/br + x16，
 //   因此回跳不读写 x16/x17，不会再破坏被复制指令写入的 x16）。
-//   回跳 B 在写入/发布/打补丁之前完成编码 + 独立解码回验；失败则 no_trampoline_range。
+//   回跳 B 与入口 B 都经 hook_encode_b 编码（内部含独立解码回验），
+//   任何编码失败都在“目标页可写 / 发布 orig / 打补丁”之前 fail-closed（no_trampoline_range）。
 //
 // **发布顺序契约（H-01）**：
 //   1) 先确认 [target, target+16) 覆盖的每一页可读（XOM 页逐页临时加 R，读完逐页还原；见 H-04）；
@@ -71,6 +73,16 @@ const HookInfo& hook_last_info();
 //   6) clear_cache，并按**原始权限**还原目标页。
 //   任何在 (4) 之前失败的路径都不得留下非空 orig。
 //   回调必须用 acquire 读取 orig。
+//
+// **并发契约（为何不需要挂起线程）**：
+//   入口只替换**一条**指令（target+4..target+16 字节不变），且替换目标是已经写好、
+//   已 clear_cache、已 R-X 的 stub。因此并发执行者要么执行旧指令（继续跑到 target+4，
+//   与原路径等价）、要么跳到已就绪的 stub；不存在撕裂指令或“跳到半成品”的窗口。
+//   代价：与补丁并发的**那一次**调用可能绕过 Hook（覆盖性竞态，非安全性竞态）。
+//
+// **orig 不变量**：orig 非空由上面的发布顺序保证。回调**不得**为 orig 为空做降级处理——
+//   读到空意味着协议被破坏，此时没有正确语义可选（入口已被 B 覆盖，无法再走原函数），
+//   保持立即暴露（fail-fast）优于返回错误数据。
 InstallResult hook_install(void* target, void* hook, std::atomic<void*>* orig_out, const Bounds* bounds);
 const char* hook_result_name(InstallResult r);
 const char* hook_last_error();

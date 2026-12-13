@@ -8,6 +8,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// ---------------------------------------------------------------------------
+// 测试注入点（仅 hooktest 构建定义；生产构建下这些符号与分支都不存在）
+// ---------------------------------------------------------------------------
 #ifdef PF_TEST_PUBLISH_BARRIER
 extern "C" void pf_test_publish_barrier(void);   // 仅 hooktest 构建存在
 #endif
@@ -17,7 +20,6 @@ extern "C" void pf_test_publish_barrier(void);   // 仅 hooktest 构建存在
 extern "C" int pf_test_encode_fail(void);
 #endif
 
-// 测试专用注入：仅当以 -DPF_TEST_MPROTECT 编译（hooktest）时生效，生产构建走真实 mprotect。
 #ifdef PF_TEST_VERIFY_FAIL
 // 仅 hooktest：0=正常 1=maps 不可读 2=映射缺失 3=权限不符（参数=页序号）
 extern "C" int pf_test_verify_fail_mode(int page_index);
@@ -32,6 +34,12 @@ extern "C" int pf_test_mprotect(void* addr, size_t len, int prot);
 
 namespace pf {
 namespace {
+
+// ===========================================================================
+// 诊断状态
+// ===========================================================================
+// g_info 保存“最近一次 hook_install 的结果”。它**不是**线程安全的：安装由单个线程
+// 顺序执行（main_zygisk.cpp 的 capture_thread），这是既有契约，不是遗漏。
 HookInfo g_info;
 
 void set_err(const char* msg) {
@@ -73,6 +81,10 @@ inline bool is_eret(uint32_t i) { return (i & 0xFFFFFC1Fu) == 0xD69F0000u; }
 //   ldraa x0,[x1]     = 0xF8200420      ldraa x0,[x1,#8]  = 0xF8201420
 //   ldrab x0,[x1]     = 0xF8A00420      ldrab x2,[sp,#16] = 0xF8A027E2
 //   掩码 0xFFA00000 → 0xF8200000 / 0xF8A00000；不会误伤 ldr x0,[x1,#8]=0xF9400420 (0xF9000000)
+//
+//   **判定顺序很重要**：LDRAA/LDRAB 的编码同时落在“单寄存器 LDR”白名单里
+//   （0xF8200420 & 0x3B000000 == 0x38000000），所以必须先判 PAC 加载、再查白名单，
+//   否则会把带认证的加载当成普通加载复制进 trampoline。
 inline bool is_ldraa(uint32_t i) { return (i & 0xFFA00000u) == 0xF8200000u; }
 inline bool is_ldrab(uint32_t i) { return (i & 0xFFA00000u) == 0xF8A00000u; }
 
@@ -90,6 +102,11 @@ inline bool is_pac_or_bti(uint32_t i) {
 
 // 白名单：复制到 trampoline 后语义一致（操作数均为寄存器/立即数/SP，
 // 不引用 PC、不写 LR、不依赖 ELR/间接分支目标）
+//
+// 注意 `(i & 0x1F000000u) == 0x0A000000u` 的**实际**语义：该掩码只保留 bit[28:24]，
+// 等于 0b01010 即整个 “logical (shifted register)” 组（AND/BIC/ORR/ORN/EOR/EON
+// 及其 S 变体，32/64 位全含；`mov xD,xN` 是 `orr`、`orr w0,w1,w2` 也在其中）。
+// 该组所有指令都不引用 PC、不写 LR，可安全复制。
 inline bool is_allowlisted_copy(uint32_t i) {
     const uint32_t m23 = i & 0xFF800000u;
     // ADD/SUB (immediate) 32/64 位（SP 允许）
@@ -98,10 +115,9 @@ inline bool is_allowlisted_copy(uint32_t i) {
     // MOVZ / MOVN / MOVK（32/64）
     if (m23 == 0x52800000u || m23 == 0xD2800000u || m23 == 0x12800000u ||
         m23 == 0x92800000u || m23 == 0x72800000u || m23 == 0xF2800000u) return true;
-    // ALU 移位寄存器组（含 MOV Xd, Xn）
-    const uint32_t m28 = i & 0x1F000000u;
-    if (m28 == 0x0A000000u || m28 == 0x8A000000u) return true;
-    // LDP/STP/STNP/LDNP（非向量、非 literal）
+    // 逻辑(移位寄存器)组（见上方注释；bit[28:24] == 0b01010）
+    if ((i & 0x1F000000u) == 0x0A000000u) return true;
+    // LDP/STP/STNP/LDNP（非 literal；向量变体同样无 PC 依赖）
     if ((i & 0x3A000000u) == 0x28000000u) return true;
     // 单寄存器 LDR/STR：bits[25:24] = 00(unscaled/pre/post) / 01(unsigned imm) / 10(register offset)
     //   对应 (i & 0x3B000000) = 0x38000000 / 0x39000000 / 0x3A000000；literal 为 0x18xxxxxx，天然排除
@@ -211,6 +227,24 @@ bool hook_encode_b(uintptr_t from, uintptr_t to, uint32_t* out) {
 
 namespace {
 
+// ===========================================================================
+// 目标页快照（[target, target+16) 最多跨 2 页）
+// ===========================================================================
+constexpr int kMaxTargetPages = 2;
+
+struct PagePerm {
+    uintptr_t base = 0;
+    int prot = 0;                 // 原始权限（只由 r/w/x 三位决定）
+    bool readable = false;        // 原本可读；false = XOM 页（`--xp`）
+    bool read_window = false;     // 是否已临时加过 R、待还原
+    char perms[5] = {0};          // 原始 maps 权限串（仅用于日志）
+};
+
+struct TargetPages {
+    PagePerm page[kMaxTargetPages];
+    int count = 0;
+};
+
 struct MappingInfo {
     uintptr_t begin = 0;
     uintptr_t end = 0;
@@ -253,209 +287,351 @@ void perms_of_prot(int prot, char* out, size_t cap) {
              (prot & PROT_WRITE) ? 'w' : '-', (prot & PROT_EXEC) ? 'x' : '-');
 }
 
-}  // namespace
+// 步骤 2：逐页确认 [target, target+16) 覆盖的每一页存在且可读/可执行，并记录原始权限。
+// 任一页拿不到 maps、越界、既不可读也不可执行 → fail-closed（target_unreadable）。
+bool stat_target_pages(uintptr_t target, size_t page_size, TargetPages* out) {
+    const uintptr_t first_page = target & ~(static_cast<uintptr_t>(page_size) - 1);
+    const uintptr_t last_page = (target + 15) & ~(static_cast<uintptr_t>(page_size) - 1);
+    out->count = (last_page == first_page) ? 1 : 2;
 
-InstallResult hook_install(void* target, void* hook, std::atomic<void*>* orig_out, const Bounds* bounds) {
-    g_info = HookInfo{};
-    if (!target || !hook || !orig_out) { set_err("null arg"); return InstallResult::bad_args; }
-    uintptr_t t = reinterpret_cast<uintptr_t>(target);
-    if (t & 0x3) { set_err("target not 4-byte aligned"); return InstallResult::bad_args; }
-    if (!bounds || !bounds->valid()) { set_err("no exec bounds"); return InstallResult::out_of_bounds; }
-    if (!in_bounds(bounds, t, 16)) { set_err("target+16 outside exec range"); return InstallResult::out_of_bounds; }
-
-    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    if (page == 0) { set_err("sysconf(_SC_PAGESIZE) failed"); return InstallResult::bad_args; }
-    const uintptr_t page_base = t & ~(static_cast<uintptr_t>(page) - 1);
-
-    // ---- H-04：读取目标指令前，确认 [t, t+16) 覆盖的**每一页**都可读 -------
-    //  * 16 字节可能跨页：逐页查映射/权限，XOM 页只对本页临时加 R，读完按原权限还原；
-    //  * 任意一页不可读且不可执行、越界、拿不到 maps：fail-closed；
-    //  * 加读/还原失败：回滚已修改的页面，不发布 orig、不改入口。
-    struct PageFix {
-        uintptr_t base = 0;
-        int prot = 0;
-        bool need_read = false;   // 原本不可读（XOM）
-        bool applied = false;     // 已经加过 R
-    };
-    PageFix fixes[2];
-    const uintptr_t first_page = t & ~(static_cast<uintptr_t>(page) - 1);
-    const uintptr_t last_page = (t + 15) & ~(static_cast<uintptr_t>(page) - 1);
-    const int npages = (last_page == first_page) ? 1 : 2;
-    int target_prot = 0;
-    char target_perms[5] = {0};
-
-    auto restore_pages = [&]() -> bool {
-        bool ok = true;
-        for (int i = npages - 1; i >= 0; --i) {
-            if (!fixes[i].applied) continue;
-            bool r = (PF_MPROTECT(reinterpret_cast<void*>(fixes[i].base), page, fixes[i].prot) == 0);
-            if (!r) {
-                r = (PF_MPROTECT(reinterpret_cast<void*>(fixes[i].base), page, fixes[i].prot) == 0);
-            }
-            if (r) fixes[i].applied = false;
-            else ok = false;
-        }
-        return ok;
-    };
-
-    for (int i = 0; i < npages; ++i) {
-        uintptr_t base = first_page + static_cast<uintptr_t>(i) * page;
-        if (base < first_page || base > UINTPTR_MAX - page) {
+    for (int i = 0; i < out->count; ++i) {
+        const uintptr_t base = first_page + static_cast<uintptr_t>(i) * page_size;
+        if (base < first_page || base > UINTPTR_MAX - page_size) {
             set_err("page address overflow");
-            return InstallResult::target_unreadable;
+            return false;
         }
         MappingInfo m{};
-        if (!mapping_of(base, &m) || m.end < base + page) {
+        if (!mapping_of(base, &m) || m.end < base + page_size) {
             set_err(i == 0 ? "cannot stat target mapping (/proc/self/maps)"
                            : "second page of target is not mapped");
-            return InstallResult::target_unreadable;
+            return false;
         }
-        const int prot = prot_of(m.perms);
-        fixes[i].base = base;
-        fixes[i].prot = prot;
-        fixes[i].need_read = (prot & PROT_READ) == 0;
-        if (fixes[i].need_read && (prot & PROT_EXEC) == 0) {
+        PagePerm& p = out->page[i];
+        p.base = base;
+        p.prot = prot_of(m.perms);
+        p.readable = (p.prot & PROT_READ) != 0;
+        p.read_window = false;
+        memcpy(p.perms, m.perms, sizeof(p.perms));
+        if (!p.readable && (p.prot & PROT_EXEC) == 0) {
             set_err(i == 0 ? "target mapping is neither readable nor executable"
                            : "second page is neither readable nor executable");
-            return InstallResult::target_unreadable;
-        }
-        if (i == 0) {
-            target_prot = prot;
-            memcpy(target_perms, m.perms, 5);
+            return false;
         }
     }
-    if (target_prot == 0) { set_err("target mapping permissions unavailable"); return InstallResult::target_unreadable; }
+    if (out->page[0].prot == 0) {
+        set_err("target mapping permissions unavailable");
+        return false;
+    }
+    return true;
+}
 
-    // 逐页临时加读（只对 XOM 页）；失败则回滚已加的页
-    for (int i = 0; i < npages; ++i) {
-        if (!fixes[i].need_read) continue;
-        if (PF_MPROTECT(reinterpret_cast<void*>(fixes[i].base), page, fixes[i].prot | PROT_READ) != 0) {
-            const bool rb_ok = restore_pages();
+// 关闭临时读权限：逐页反序，每页最多 2 次尝试。返回是否全部还原成功。
+//   * XOM 页“还原失败”是**不可回滚**的（mprotect 已被拒绝），只能上报；
+//     这也是 mprotect_failed 的一个语义：Hook 未装，但页面可能残留可读。
+bool close_read_window(TargetPages* pages, size_t page_size) {
+    bool ok = true;
+    for (int i = pages->count - 1; i >= 0; --i) {
+        PagePerm& p = pages->page[i];
+        if (!p.read_window) continue;
+        bool restored = (PF_MPROTECT(reinterpret_cast<void*>(p.base), page_size, p.prot) == 0);
+        if (!restored) {
+            restored = (PF_MPROTECT(reinterpret_cast<void*>(p.base), page_size, p.prot) == 0);
+        }
+        if (restored) p.read_window = false;
+        else ok = false;
+    }
+    return ok;
+}
+
+// 打开 XOM 页的临时读权限（只对原本不可读的页）。失败时回滚已打开的页并上报。
+bool open_read_window(TargetPages* pages, size_t page_size) {
+    for (int i = 0; i < pages->count; ++i) {
+        PagePerm& p = pages->page[i];
+        if (p.readable) continue;
+        if (PF_MPROTECT(reinterpret_cast<void*>(p.base), page_size, p.prot | PROT_READ) != 0) {
+            const bool rolled_back = close_read_window(pages, page_size);
             set_err(i == 0 ? "mprotect target readable failed"
-                           : (rb_ok ? "mprotect second page readable failed"
-                                    : "mprotect second page readable failed; rollback incomplete"));
-            return InstallResult::mprotect_failed;
+                           : (rolled_back ? "mprotect second page readable failed"
+                                          : "mprotect second page readable failed; rollback incomplete"));
+            return false;
         }
-        fixes[i].applied = true;
+        p.read_window = true;
     }
+    return true;
+}
 
-    uint32_t insns[4];
-    memcpy(insns, target, sizeof(insns));
-
-    // 读完立即按原权限还原所有临时加读的页
-    if (!restore_pages()) {
-        set_err("restore target perms after read failed");
-        return InstallResult::mprotect_failed;
-    }
-
-    // 逐条解码将被复制的 16 字节：白名单 + 显式拒绝
+// 步骤 4：4 条序言逐条判定。白名单之外一律拒绝（不做指令重定位）。
+// 第 4 条是 RET/BR 时允许（trampoline 到此结束，回跳 B 成为不可达尾码）。
+InstallResult check_prologue(const uint32_t prologue[4]) {
     for (int i = 0; i < 4; ++i) {
-        InsnVerdict v = hook_classify_insn(insns[i]);
+        const InsnVerdict v = hook_classify_insn(prologue[i]);
         if (v == InsnVerdict::safe) continue;
-        if (v == InsnVerdict::terminal && i == 3) continue;   // 第 4 条是 RET/BR：trampoline 到此结束，安全
+        if (v == InsnVerdict::terminal && i == 3) continue;
         char buf[96];
-        snprintf(buf, sizeof(buf), "insn[%d]=0x%08x %s", i, insns[i], hook_verdict_name(v));
+        snprintf(buf, sizeof(buf), "insn[%d]=0x%08x %s", i, prologue[i], hook_verdict_name(v));
         set_err(buf);
         if (v == InsnVerdict::pcrel) return InstallResult::pcrel_in_prologue;
         if (v == InsnVerdict::terminal) return InstallResult::short_function;   // 前 3 条内出现 RET/BR
         return InstallResult::unsupported_instruction;
     }
+    return InstallResult::ok;
+}
 
-    // 就近分配一页：入口的 B.imm26 只能跳 ±128MB。
-    // libil2cpp 自己就占 ~132MB，普通 mmap(hint) 经常落不进范围，再用
-    // MAP_FIXED_NOREPLACE 做页级扫描兜底。
-    void* tramp = MAP_FAILED;
-    const intptr_t kMaxDelta = 128 * 1024 * 1024 - static_cast<intptr_t>(page);
+// ===========================================================================
+// trampoline 页所有权
+// ===========================================================================
+// 三种状态必须区分清楚：
+//   * 尚未提交（!committed）：任何失败返回都必须 munmap，否则会留下可执行页；
+//   * 已提交（committed）  ：入口已（或即将无条件）patch，页面必须永久保留；
+//   * degraded             ：Hook 已生效，页面同样必须保留 —— 不能因为返回错误就回收。
+// 因此“提交”点被显式放在**发布 orig 之前**：一旦 orig 可能被回调读到，页就不能再释放。
+struct TrampolinePage {
+    void* base = MAP_FAILED;
+    size_t size = 0;
+    bool committed = false;
 
-    auto in_range = [&](void* p) {
-        intptr_t diff = reinterpret_cast<intptr_t>(p) - static_cast<intptr_t>(t);
-        return diff > -kMaxDelta && diff < kMaxDelta && (diff & 3) == 0;
-    };
+    TrampolinePage() = default;
+    TrampolinePage(const TrampolinePage&) = delete;
+    TrampolinePage& operator=(const TrampolinePage&) = delete;
 
-    for (int i = 1; i <= 64 && tramp == MAP_FAILED; ++i) {
-        intptr_t delta = static_cast<intptr_t>(i) * 2 * 1024 * 1024;
-        for (int sign = -1; sign <= 1 && tramp == MAP_FAILED; sign += 2) {
-            if (sign < 0 && static_cast<intptr_t>(page_base) < delta) continue;
-            void* hint = reinterpret_cast<void*>(static_cast<intptr_t>(page_base) + sign * delta);
-            void* p = mmap(hint, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) continue;
-            if (in_range(p)) tramp = p;
-            else munmap(p, page);
-        }
+    ~TrampolinePage() {
+        if (base != MAP_FAILED && !committed) munmap(base, size);
     }
+
+    uint8_t* bytes() const { return reinterpret_cast<uint8_t*>(base); }
+    void commit() { committed = true; }
+
+    // 步骤 5：在 target 的 ±128 MiB 内分配一页（入口 B 的 imm26 只能跳这么远）。
+    //   libil2cpp 自己就占 ~132MB，普通 mmap(hint) 经常落不进范围，
+    //   再用 MAP_FIXED_NOREPLACE 做页级扫描兜底。
+    bool allocate_near(uintptr_t target, size_t page_size) {
+        const uintptr_t page_base = target & ~(static_cast<uintptr_t>(page_size) - 1);
+        const intptr_t kMaxDelta = 128 * 1024 * 1024 - static_cast<intptr_t>(page_size);
+
+        auto in_range = [&](void* p) {
+            const intptr_t diff = reinterpret_cast<intptr_t>(p) - static_cast<intptr_t>(target);
+            return diff > -kMaxDelta && diff < kMaxDelta && (diff & 3) == 0;
+        };
+
+        for (int i = 1; i <= 64 && base == MAP_FAILED; ++i) {
+            const intptr_t delta = static_cast<intptr_t>(i) * 2 * 1024 * 1024;
+            for (int sign = -1; sign <= 1 && base == MAP_FAILED; sign += 2) {
+                if (sign < 0 && static_cast<intptr_t>(page_base) < delta) continue;
+                void* hint = reinterpret_cast<void*>(static_cast<intptr_t>(page_base) + sign * delta);
+                void* p = mmap(hint, page_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) continue;
+                if (in_range(p)) base = p;
+                else munmap(p, page_size);
+            }
+        }
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-    for (intptr_t off = static_cast<intptr_t>(page); tramp == MAP_FAILED && off <= kMaxDelta; off += 64 * 1024) {
-        for (int sign = -1; sign <= 1 && tramp == MAP_FAILED; sign += 2) {
-            intptr_t want = static_cast<intptr_t>(page_base) + sign * off;
-            if (want <= 0) continue;
-            void* p = mmap(reinterpret_cast<void*>(want), page, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-            if (p == MAP_FAILED || p != reinterpret_cast<void*>(want)) {
-                if (p != MAP_FAILED) munmap(p, page);
-                continue;
+        for (intptr_t off = static_cast<intptr_t>(page_size);
+             base == MAP_FAILED && off <= kMaxDelta; off += 64 * 1024) {
+            for (int sign = -1; sign <= 1 && base == MAP_FAILED; sign += 2) {
+                const intptr_t want = static_cast<intptr_t>(page_base) + sign * off;
+                if (want <= 0) continue;
+                void* p = mmap(reinterpret_cast<void*>(want), page_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                if (p == MAP_FAILED || p != reinterpret_cast<void*>(want)) {
+                    if (p != MAP_FAILED) munmap(p, page_size);
+                    continue;
+                }
+                if (in_range(p)) {
+                    base = p;
+                } else {
+                    // 不可达：kMaxDelta = 128MiB - page，且 off 是 64KiB 步长的最大值仍
+                    // 满足 |want - target| < kMaxDelta、want 页对齐 ⇒ in_range 恒真。
+                    // 这里保留 munmap 只为“成功拿到页但不合范围”时也不泄漏。
+                    munmap(p, page_size);
+                }
             }
-            if (in_range(p)) tramp = p;
+        }
+        if (base == MAP_FAILED) {
+            set_err("no trampoline within +/-128MB");
+            return false;
+        }
+        size = page_size;
+        g_info.tramp_delta_kb =
+            static_cast<int32_t>((reinterpret_cast<intptr_t>(base) - static_cast<intptr_t>(target)) / 1024);
+        return true;
+    }
+};
+
+// 步骤 6a：回跳 `B`（tramp+32 → target+16）+ 独立解码回验。
+// 失败必须在写页/发布/打补丁之前发生（fail-closed）。
+bool encode_back_jump(uintptr_t target, const uint8_t* tramp, uint32_t* out) {
+    const uintptr_t back_pc = reinterpret_cast<uintptr_t>(tramp) + 32;
+    uint32_t insn = 0;
+    if (!hook_encode_b(back_pc, target + 16, &insn)) return false;
+    uintptr_t decoded = 0;
+    if (!hook_decode_b(back_pc, insn, &decoded) || decoded != target + 16) return false;
+#ifdef PF_TEST_ENCODE_FAIL
+    if (pf_test_encode_fail()) return false;   // 仅 hooktest：强制失败路径
+#endif
+    *out = insn;
+    return true;
+}
+
+// 步骤 6b：写 trampoline 内容
+//   [0..16)  远跳 stub：ldr x16,#8; br x16; <hook>     ← 入口 B 跳到这里
+//   [16..36) 原 4 条指令 + 单条 `B target+16`          ← 给 orig 用（无 scratch 寄存器）
+void build_trampoline(uint8_t* tramp, const uint32_t prologue[4], uint32_t back_jump, void* hook) {
+    uint32_t stub[4] = {0};
+    stub[0] = 0x58000050u;   // ldr x16, #8
+    stub[1] = 0xD61F0200u;   // br  x16
+    uint64_t hook_addr = reinterpret_cast<uint64_t>(hook);
+    memcpy(&stub[2], &hook_addr, sizeof(hook_addr));
+    memcpy(tramp, stub, sizeof(stub));
+
+    uint32_t code[5] = {0};
+    memcpy(code, prologue, 16);
+    code[4] = back_jump;     // b target+16（直接 PC 相对；clobber 集为空）
+    memcpy(tramp + 16, code, sizeof(code));
+}
+
+// ===========================================================================
+// 步骤 11：目标页权限恢复 + maps 回读校验
+// ===========================================================================
+constexpr int kRestoreAttempts = 3;
+
+// 逐页回读 /proc/self/maps，与实际记录的原权限比对。
+// 不信任 mprotect 返回值：即使 rc==0 也可能没生效（测试用例 [10] A 就是这种注入）。
+bool verify_target_perms(const TargetPages& pages, char* detail, size_t cap) {
+    for (int i = 0; i < pages.count; ++i) {
+        int injected = 0;
+#ifdef PF_TEST_VERIFY_FAIL
+        injected = pf_test_verify_fail_mode(i);
+#endif
+        if (injected == 1) { snprintf(detail, cap, "page[%d] maps unreadable", i); return false; }
+        if (injected == 2) { snprintf(detail, cap, "page[%d] mapping missing", i); return false; }
+        MappingInfo m{};
+        if (!mapping_of(pages.page[i].base, &m)) {
+            snprintf(detail, cap, "page[%d] mapping missing", i);
+            return false;
+        }
+        int actual = prot_of(m.perms);
+        if (injected == 3) actual ^= PROT_WRITE;   // 仅测试：模拟“返回值成功但实际权限不符”
+        if (actual != pages.page[i].prot) {
+            char want[4] = {0}, got[4] = {0};
+            perms_of_prot(pages.page[i].prot, want, sizeof(want));
+            perms_of_prot(actual, got, sizeof(got));
+            snprintf(detail, cap, "page[%d] %s expected %s", i, got, want);
+            return false;
         }
     }
-    if (tramp == MAP_FAILED) { set_err("no trampoline within +/-128MB"); return InstallResult::no_trampoline_range; }
-    g_info.tramp_delta_kb = static_cast<int32_t>((reinterpret_cast<intptr_t>(tramp) - static_cast<intptr_t>(t)) / 1024);
+    return true;
+}
 
-    // ---- H-02：先算出回跳 `B`，失败则在写页/发布/打补丁之前 fail-closed ----
-    //  B 的 PC 是它自身地址 = tramp + 16（复制 4 条）+ 16 = tramp + 32；目标固定 target+16。
-    //  不借道 x16/x17（旧实现 ldr x16,#8; br x16 会破坏被复制指令写入的 x16）。
-    const uintptr_t back_pc = reinterpret_cast<uintptr_t>(tramp) + 32;
-    uint32_t back_b = 0;
-    bool back_ok = hook_encode_b(back_pc, t + 16, &back_b);
-    uintptr_t back_dec = 0;
-    if (back_ok) back_ok = hook_decode_b(back_pc, back_b, &back_dec) && back_dec == t + 16;
-#ifdef PF_TEST_ENCODE_FAIL
-    if (pf_test_encode_fail()) back_ok = false;   // 仅 hooktest：强制失败路径
-#endif
-    if (!back_ok) {
-        // 该页从未写入有效代码、从未 mprotect(RX)、从未发布、从未被执行 → 可直接回收
+// 只对**被加过 W 的第 0 页**做 mprotect（写权限只在第 0 页上给过）；校验覆盖两页。
+// 第 1 页在读完原始指令后就已还原，这里再校验一次可捕获注入/竞态；不一致时同样降到 degraded。
+bool restore_target_prot_and_verify(const TargetPages& pages, size_t page_size, int target_prot,
+                                    char* last_detail, size_t detail_cap) {
+    for (int attempt = 1; attempt <= kRestoreAttempts; ++attempt) {
+        if (attempt > 1) usleep(5000 * (attempt - 1));
+        errno = 0;
+        const int rc = PF_MPROTECT(reinterpret_cast<void*>(pages.page[0].base), page_size, target_prot);
+        const int saved_errno = errno;
+        char detail[96] = {0};
+        if (verify_target_perms(pages, detail, sizeof(detail))) return true;
+        if (rc != 0) {
+            snprintf(last_detail, detail_cap, "mprotect rc=%d errno=%d; %s", rc, saved_errno, detail);
+        } else {
+            snprintf(last_detail, detail_cap, "mprotect ok but %s", detail);
+        }
+        LOGW("hook restore attempt %d/%d failed: %s", attempt, kRestoreAttempts, last_detail);
+    }
+    return false;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 安装入口
+//   1 参数/对齐/Bounds 预检      2 目标页快照        3 读原始 16 字节（XOM 加读窗口）
+//   4 指令安全检查               5 近邻页分配        6 编码两条 B + 构建 trampoline
+//   7 trampoline 置 R-X + 同步   8 目标页 +W         9 发布 orig
+//  10 提交入口补丁（不可逆）    11 目标页权限恢复+校验   12 结果
+// 提交点在第 10 步：此前失败一律可回滚（munmap + 不发布 orig + 不改入口）；
+// 此后失败只能进入 installed_restore_failed（Hook 已生效，保留原事实）。
+// ---------------------------------------------------------------------------
+InstallResult hook_install(void* target, void* hook, std::atomic<void*>* orig_out, const Bounds* bounds) {
+    g_info = HookInfo{};
+
+    // ---- 1. 参数与地址预检 ------------------------------------------------
+    if (!target || !hook || !orig_out) { set_err("null arg"); return InstallResult::bad_args; }
+    const uintptr_t target_addr = reinterpret_cast<uintptr_t>(target);
+    if (target_addr & 0x3) { set_err("target not 4-byte aligned"); return InstallResult::bad_args; }
+    if (!bounds || !bounds->valid()) { set_err("no exec bounds"); return InstallResult::out_of_bounds; }
+    if (!in_bounds(bounds, target_addr, 16)) {
+        set_err("target+16 outside exec range");
+        return InstallResult::out_of_bounds;
+    }
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    if (page_size == 0) { set_err("sysconf(_SC_PAGESIZE) failed"); return InstallResult::bad_args; }
+
+    // ---- 2. 目标页快照（maps + 原始权限；含 XOM 判定）---------------------
+    TargetPages pages;
+    if (!stat_target_pages(target_addr, page_size, &pages)) return InstallResult::target_unreadable;
+    const int target_prot = pages.page[0].prot;
+
+    // ---- 3. 读原始 16 字节（XOM 页临时加 R，读完立即按原权限还原）---------
+    if (!open_read_window(&pages, page_size)) return InstallResult::mprotect_failed;
+    uint32_t prologue[4];
+    memcpy(prologue, target, sizeof(prologue));
+    if (!close_read_window(&pages, page_size)) {
+        set_err("restore target perms after read failed");
+        return InstallResult::mprotect_failed;
+    }
+
+    // ---- 4. 指令安全检查（白名单 + 显式拒绝；不做重定位）------------------
+    const InstallResult verdict = check_prologue(prologue);
+    if (verdict != InstallResult::ok) return verdict;
+
+    // ---- 5. 近邻 trampoline 页 -------------------------------------------
+    TrampolinePage tramp_page;
+    if (!tramp_page.allocate_near(target_addr, page_size)) return InstallResult::no_trampoline_range;
+
+    // ---- 6. 先算出两条 `B`（含独立解码回验），再写页 ----------------------
+    // 两条分支指令都在写页之前算好：任何编码失败都发生在“页面可写 / 已发布 / 已打补丁”之前。
+    uint32_t back_jump = 0;
+    if (!encode_back_jump(target_addr, tramp_page.bytes(), &back_jump)) {
         set_err("back-jump B out of range");
-        munmap(tramp, page);
+        return InstallResult::no_trampoline_range;      // tramp_page 析构自动 munmap
+    }
+    uint32_t entry_branch = 0;
+    // 入口 B 复用同一编码器（含解码回验）：与回跳只有一条已被单测覆盖的实现路径。
+    // 该分支不可达 —— allocate_near 已保证 |tramp - target| < 128MiB - page 且 4 字节对齐。
+    if (!hook_encode_b(target_addr, reinterpret_cast<uintptr_t>(tramp_page.base), &entry_branch)) {
+        set_err("entry-jump B out of range");
         return InstallResult::no_trampoline_range;
     }
 
-    // 同一页里放两样东西：
-    //   [0..16)  远跳 stub：ldr x16,#8; br x16; <hook>          ← 入口 B 跳到这
-    //   [16..36) trampoline：原 4 条指令 + 单条 B target+16 → 给 orig 用（无 scratch 寄存器）
-    {
-        uint32_t stub[4] = {0};
-        stub[0] = 0x58000050u;  // ldr x16, #8
-        stub[1] = 0xD61F0200u;  // br  x16
-        uint64_t hook_addr = reinterpret_cast<uint64_t>(hook);
-        memcpy(&stub[2], &hook_addr, sizeof(hook_addr));
-        memcpy(tramp, stub, sizeof(stub));
+    build_trampoline(tramp_page.bytes(), prologue, back_jump, hook);
 
-        uint32_t code[5] = {0};
-        memcpy(code, insns, 16);
-        code[4] = back_b;       // b target+16（直接 PC 相对；clobber 集为空）
-        memcpy(reinterpret_cast<uint8_t*>(tramp) + 16, code, sizeof(code));
-
-        __builtin___clear_cache(reinterpret_cast<char*>(tramp),
-                                reinterpret_cast<char*>(tramp) + 36);
-        if (PF_MPROTECT(tramp, page, PROT_READ | PROT_EXEC) != 0) {
-            set_err("mprotect stub page R-X failed");
-            munmap(tramp, page);
-            return InstallResult::mprotect_failed;
-        }
-    }
-
-    // 目标页取得写权限：保留原始 R/X，只加 W（XOM 页也只需 W，写完后按原权限还原）。
-    if (PF_MPROTECT(reinterpret_cast<void*>(first_page), page, target_prot | PROT_WRITE) != 0) {
-        set_err("mprotect target writable failed");
-        munmap(tramp, page);
+    // ---- 7. trampoline 置 R-X 并同步 I-cache ------------------------------
+    // 顺序：先写内容（页面当前为 RW）→ 清 D-cache/I-cache → 再置 R-X。
+    // 其它线程此时还看不到这页（入口尚未 patch），因此不存在“执行到半成品”的窗口。
+    __builtin___clear_cache(reinterpret_cast<char*>(tramp_page.base),
+                            reinterpret_cast<char*>(tramp_page.base) + 36);
+    if (PF_MPROTECT(tramp_page.base, page_size, PROT_READ | PROT_EXEC) != 0) {
+        set_err("mprotect stub page R-X failed");
         return InstallResult::mprotect_failed;
     }
-    g_info.pages_touched = 1;
 
-    // ---- H-01：trampoline 已写/已同步/RX、目标页已可写，先 release 发布 orig，
-    //            再原子安装入口补丁。此窗口内入口尚未 patch，没有线程能进入 hook。
-    orig_out->store(reinterpret_cast<uint8_t*>(tramp) + 16, std::memory_order_release);
+    // ---- 8. 目标页取得写权限：保留原始 R/X，只加 W（XOM 页也只需 W）------
+    if (PF_MPROTECT(reinterpret_cast<void*>(pages.page[0].base), page_size, target_prot | PROT_WRITE) != 0) {
+        set_err("mprotect target writable failed");
+        return InstallResult::mprotect_failed;
+    }
+    g_info.pages_touched = 1;   // 只对第 0 页加过 W（XOM 临时加读不计入）
+
+    // ---- 9. 发布 orig（release）；提交 trampoline 所有权；显式全屏障 ------
+    // trampoline 已写/已同步/R-X、目标页已可写：此刻之后 trampoline 不可再回收。
+    tramp_page.commit();
+    orig_out->store(reinterpret_cast<uint8_t*>(tramp_page.base) + 16, std::memory_order_release);
     // H-01 补充：显式 Store-Store 屏障（ARM64 上为 dmb ish）。release/acquire 只覆盖
     // “同一地址”的同步；入口补丁是通过**取指**被观察到的，不构成对 orig 的 acquire，
     // 因此这里用一个完整屏障把 orig 的可见性严格排在补丁之前。
@@ -465,69 +641,26 @@ InstallResult hook_install(void* target, void* hook, std::atomic<void*>* orig_ou
     pf_test_publish_barrier();
 #endif
 
-    // 4 字节对齐的单次 store 在 arm64 上是原子的；不会出现"半条指令"
-    int32_t delta = static_cast<int32_t>((reinterpret_cast<intptr_t>(tramp) - static_cast<intptr_t>(t)) >> 2);
-    uint32_t b = 0x14000000u | (static_cast<uint32_t>(delta) & 0x03FFFFFFu);
-    __atomic_store_n(reinterpret_cast<uint32_t*>(t), b, __ATOMIC_SEQ_CST);
+    // ---- 10. 提交入口补丁（不可逆）---------------------------------------
+    // 4 字节对齐的单次 store 在 arm64 上是原子的；不会出现"半条指令"。
+    // 只替换 1 条指令、target+4..target+16 保持不变，因此并发执行者要么执行旧指令、
+    // 要么跳到已就绪的 stub，不存在撕裂状态（详见 docs/audit/HOOK_ENGINE_SECURITY_REFACTOR.md §3A）。
+    __atomic_store_n(reinterpret_cast<uint32_t*>(target_addr), entry_branch, __ATOMIC_SEQ_CST);
     g_info.patch_bytes = 4;
-    __builtin___clear_cache(reinterpret_cast<char*>(t), reinterpret_cast<char*>(t) + 4);
+    __builtin___clear_cache(reinterpret_cast<char*>(target_addr),
+                            reinterpret_cast<char*>(target_addr) + 4);
 
-    // ---- H-05：按原始权限恢复，并对 [t, t+16) 覆盖的每一页回读校验 ----
-    //  * 不信任 mprotect 返回值：每次尝试后都读 /proc/self/maps 对比原始权限；
-    //  * 有限重试（3 次，5 ms/10 ms 退避），不做无限循环；
-    //  * 任一步失败都不清 orig、不释放 trampoline、不回滚入口（保持 Hook 生效事实）。
-    auto verify_pages = [&](char* detail, size_t cap) -> bool {
-        for (int i = 0; i < npages; ++i) {
-            int mode = 0;
-#ifdef PF_TEST_VERIFY_FAIL
-            mode = pf_test_verify_fail_mode(i);
-#endif
-            if (mode == 1) { snprintf(detail, cap, "page[%d] maps unreadable", i); return false; }
-            if (mode == 2) { snprintf(detail, cap, "page[%d] mapping missing", i); return false; }
-            MappingInfo vm{};
-            if (!mapping_of(fixes[i].base, &vm)) {
-                snprintf(detail, cap, "page[%d] mapping missing", i);
-                return false;
-            }
-            int actual = prot_of(vm.perms);
-            if (mode == 3) actual ^= PROT_WRITE;   // 仅测试：模拟"返回值成功但实际权限不符"
-            if (actual != fixes[i].prot) {
-                char want[4] = {0}, got[4] = {0};
-                perms_of_prot(fixes[i].prot, want, sizeof(want));
-                perms_of_prot(actual, got, sizeof(got));
-                snprintf(detail, cap, "page[%d] %s expected %s", i, got, want);
-                return false;
-            }
-        }
-        return true;
-    };
-
-    constexpr int kRestoreAttempts = 3;
-    bool restored = false;
+    // ---- 11. 按原始权限恢复 + 回读校验（不信任 mprotect 返回值）-----------
     char last_detail[96] = {0};
-    for (int attempt = 1; attempt <= kRestoreAttempts && !restored; ++attempt) {
-        if (attempt > 1) usleep(5000 * (attempt - 1));
-        errno = 0;
-        int rc = PF_MPROTECT(reinterpret_cast<void*>(first_page), page, target_prot);
-        int saved_errno = errno;
-        char detail[96] = {0};
-        if (verify_pages(detail, sizeof(detail))) {
-            restored = true;
-            break;
-        }
-        if (rc != 0) {
-            snprintf(last_detail, sizeof(last_detail), "mprotect rc=%d errno=%d; %s", rc,
-                     saved_errno, detail);
-        } else {
-            snprintf(last_detail, sizeof(last_detail), "mprotect ok but %s", detail);
-        }
-        LOGW("hook restore attempt %d/%d failed: %s", attempt, kRestoreAttempts, last_detail);
-    }
+    const bool restored = restore_target_prot_and_verify(pages, page_size, target_prot,
+                                                         last_detail, sizeof(last_detail));
     g_info.restore_ok = restored;
 
     LOGI("hook %s: target=%p tramp=%p delta=%dKB patch=4B pages=1 perms=%s restore=%d",
-         restored ? "ok" : "ACTIVE-BUT-RESTORE-FAILED", target, tramp, g_info.tramp_delta_kb,
-         target_perms, restored ? 1 : 0);
+         restored ? "ok" : "ACTIVE-BUT-RESTORE-FAILED", target, tramp_page.base,
+         g_info.tramp_delta_kb, pages.page[0].perms, restored ? 1 : 0);
+
+    // ---- 12. 结果：Hook 已生效但权限未恢复 → degraded（不回滚、不清 orig）-
     if (!restored) {
         char buf[96] = {0};
         snprintf(buf, sizeof(buf), "restore failed after %d attempts: %s", kRestoreAttempts,

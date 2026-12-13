@@ -351,6 +351,23 @@ static bool maps_containing(uintptr_t addr, MapSpan* out) {
     return ok;
 }
 
+// 目标必须落在 libil2cpp 的可执行段内。正常路径用 ELF 的 PF_X 段做 bounds；
+// 翻译层下 arm64 段可能不是 PF_X（实测 /proc/self/maps 里是 r--p），此时先记告警，
+// 退化为“目标所在映射”作为 bounds（仍会做 16 字节越界检查，且 hook_install 内部
+// 还会再用 /proc/self/maps 逐页复核）。
+static pf::Bounds exec_bounds_for(void* target, pf::Bounds elf_bounds, const char* name) {
+    if (elf_bounds.valid()) return elf_bounds;
+    MapSpan span{};
+    if (maps_containing(reinterpret_cast<uintptr_t>(target), &span)) {
+        elf_bounds.begin = span.begin;
+        elf_bounds.end = span.end;
+        LOGW("bounds fallback for %s: %p..%p (%s %s)", name,
+             reinterpret_cast<void*>(elf_bounds.begin), reinterpret_cast<void*>(elf_bounds.end),
+             span.perms, span.path);
+    }
+    return elf_bounds;
+}
+
 // 只接受 offset==0 的映射（其 begin 必然映射且可读，可直接验证 ELF magic）
 static void* il2cpp_base_from_maps() {
     FILE* f = fopen("/proc/self/maps", "re");
@@ -447,7 +464,7 @@ void* capture_thread(void*) {
 
     // 目标必须落在 libil2cpp 的可执行段内。正常路径用 ELF 的 PF_X 段做 bounds；
     // 翻译层下 arm64 段可能不是 PF_X（实测 /proc/self/maps 里是 r--p），此时先记告警，
-    // 由 install() 退化为“目标所在映射”作为 bounds（仍会做 16 字节越界检查）。
+    // 由 exec_bounds_for() 退化为“目标所在映射”作为 bounds（仍会做 16 字节越界检查）。
     pf::Bounds bounds{};
     {
         void* tb = nullptr;
@@ -471,17 +488,7 @@ void* capture_thread(void*) {
             LOGW("hook %s: already installed, skip", name);
             return pf::InstallOutcome::installed;
         }
-        pf::Bounds b = bounds;
-        if (!b.valid()) {
-            MapSpan span{};
-            if (maps_containing(reinterpret_cast<uintptr_t>(target), &span)) {
-                b.begin = span.begin;
-                b.end = span.end;
-                LOGW("bounds fallback for %s: %p..%p (%s %s)", name,
-                     reinterpret_cast<void*>(b.begin), reinterpret_cast<void*>(b.end), span.perms,
-                     span.path);
-            }
-        }
+        pf::Bounds b = exec_bounds_for(target, bounds, name);
         pf::InstallResult r = pf::hook_install(target, fn, orig, &b);
         unsigned long rva = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(target) -
                                                       reinterpret_cast<uintptr_t>(g_il2cpp_base));
@@ -514,12 +521,29 @@ void* capture_thread(void*) {
     g_protection_degraded.store(plan.degraded, std::memory_order_release);
     flog("hooked compress=%p decompress=%p orig=%p/%p", c, d, orig_c, orig_d);
 
-    if (plan.degraded) {
-        // Hook 已生效但页权限恢复失败：保留 Hook、关闭转发、不启动 sender、不输出 ready。
+    // F-01：正常启动的**唯一**条件是「双 Hook 全部 installed」（plan.start_sender）。
+    // 不再从 any_installed 推导正常状态：部分安装（一个 installed、一个 failed）曾经
+    // 会以 protection=ok + ready 启动，只捕获一半流量。
+    // 此分支**不卸载**已生效的 Hook：它仍会调 orig、原样返回，只是不再复制/投递。
+    if (!plan.start_sender) {
         g_forward_enabled.store(false, std::memory_order_release);
-        LOGE("protection degraded: hooks active but forwarding disabled (restart game to retry)");
-        flog("protection=degraded hooks=compress:%d,decompress:%d reason=page-perms",
-             static_cast<int>(oc), static_cast<int>(od));
+        if (plan.degraded) {
+            // 入口已生效但页权限未恢复：保留 Hook、关闭转发、不启动 sender、不输出 ready。
+            LOGE("protection degraded: hooks active but forwarding disabled (restart game to retry)");
+            flog("protection=degraded hooks=compress:%d,decompress:%d reason=page-perms",
+                 static_cast<int>(oc), static_cast<int>(od));
+        } else if (plan.partial) {
+            // 部分安装：另一个 Hook 在补丁前被拒绝（目标未修改、orig 未发布）。
+            LOGE("partial install: forwarding disabled (compress=%d decompress=%d)",
+                 static_cast<int>(oc), static_cast<int>(od));
+            flog("protection=partial hooks=compress:%d,decompress:%d reason=partial-install",
+                 static_cast<int>(oc), static_cast<int>(od));
+        } else {
+            // 不可达：!any_installed 已在上面返回。防御性兵底：绝不开转发。
+            LOGE("install plan indeterminate: forwarding disabled");
+            flog("protection=unknown hooks=compress:%d,decompress:%d reason=indeterminate",
+                 static_cast<int>(oc), static_cast<int>(od));
+        }
         while (true) sleep(3600);
         return nullptr;
     }
