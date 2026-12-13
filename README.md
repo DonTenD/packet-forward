@@ -89,6 +89,23 @@ x86_64 模拟器（两段式）：
 - 近邻页分配失败或回跳 `B` 无法编码；
 - 目标页权限恢复失败（此时返回 `installed_restore_failed`，上层进入 `protection=degraded`）。
 
+#### 双 Hook 启动门禁（`install_state.h` 的启动契约）
+
+以上逐 Hook 的 fail-closed 只保证“单个 Hook 不装错”；**是否允许转发**另有独立门禁（实现：`jni/install_state.h` 的 `plan_init()` + `jni/main_zygisk.cpp` 的 `capture_thread`）：
+
+| 安装结果组合 | 转发 | sender | 正常 `ready` | 日志/状态 |
+|---|---|---|---|---|
+| `installed` + `installed` | **开** | 启动 | 输出 | `protection=ok` |
+| `installed` + `failed`（或反之） | **关** | 不启动 | **不输出** | `protection=partial … reason=partial-install` |
+| 任一 `installed_degraded` | **关** | 不启动 | **不输出** | `protection=degraded … reason=page-perms` |
+| `failed` + `failed` | 关（完全 idle） | 不启动 | 不输出 | 仅 `LOGE("no hook installed, idle")` |
+
+- **部分安装不是“部分可用”**：转发是双向语义，只装上一个方向时**不开启任何转发**，并且**不得**报告 `ready`、**不得**让状态机得出 “Forwarding verified”。
+- 已生效的那一侧 Hook **不卸载**：入口补丁与 trampoline 保留，回调仍先调用 `orig()` 并原样返回，对游戏行为无影响（仅不再复制/入队）。
+- `installed_degraded` 一律按 `degraded` 上报；`degraded` 优先级高于 `partial`；两者互斥。
+
+> **版本边界（重要）**：上述门禁属于**未发布的后续修复源码基线**（工作区 commit `ccd8d4bc2300e19f093fcb5546fca0d29a54d10c`），**不在**已正式发布的 **v0.1.4**（ZIP `caf81f94…` / ARM64 `e9dc0a88…`）中。正式 v0.1.4 在“部分安装”时仍会按旧逻辑开启转发并输出 `protection=ok` + `ready (live=1)` —— 这是已确认缺陷 **F-01**，修复转入后续版本（规划 `0.1.5` / `versionCode 6`）。身份与差异见 `docs/STATUS.md`。
+
 ### 3.3 只读自检（`verify`）
 
 `verify:true` 时：
@@ -317,6 +334,26 @@ ZIP 根目录应为模块布局：`module.prop`、`service.sh`、`backend.sh`、
 - 本仓库**只包含生产构建与运行所需文件**；`tests/`、`tools/`、`docs/`、抓包、审计报告、设备配置均不公开。
 - 本仓库不包含 `deploy.sh`/`verify-readonly.sh`；安装/配置请按 §5 手工执行。
 
+### 6.6 修改目标包名（非默认场景）
+
+当前只支持 `com.bilibili.umamusu`。若需改包名，必须同时修改 **8 个源文件（共 10 处）** 并重新构建；另需处理 **2 个预构建二进制内的字符串**（重新构建后自动更新，**不要**手改 `.so`）：
+
+| 文件 | 位置 | 作用 |
+|---|---|---|
+| `jni/main_zygisk.cpp` | `:46` `kPackages[]` | 真机 Zygisk 路径的包名匹配 |
+| `jni/main_zygisk.cpp` | `:152` `flog()` 默认日志路径 | `/data/data/<pkg>/files/pf.log` 兜底 |
+| `jni/boot_x86_64.cpp` | `:38` `kPackages[]` | x86_64 引导入口匹配 |
+| `jni/config.h` | `:136` `pk` 兜底默认值 | 配置路径模板的 pkg 参数 |
+| `dist/service.sh` | `:21` `PKG=${PF_PKG:-…}` | 开机同步 / 镜像 / payload 路径 |
+| `dist/backend.sh` | `:23` `PF_PKG=${PF_PKG:-…}` | WebUI 后端默认包名 |
+| `dist/uninstall.sh` | `:15` `PKG=…`（另 `:12` 帮助文本路径） | 卸载提示 |
+| `dist/action.sh` | `:57` 帮助文本路径 | 手工配置指引 |
+| `dist/webroot/index.html` | `:46` 遮蔽配置路径展示 | 页面提示 |
+
+- **2 处二进制字符串**：`zygisk/arm64-v8a.so` 与 `zygisk/x86_64.so` 各内嵌 1 处包名字符串（来自上述 `kPackages` / 兜底常量）。
+- `dist/webroot/app.js` **不含**包名（全部由后端返回值驱动）。
+- 行号基于工作区 commit `ccd8d4b`；修改包名时请同步更新本节。
+
 ---
 
 ## 7. 已验证设备与兼容性
@@ -393,3 +430,7 @@ ZIP 根目录应为模块布局：`module.prop`、`service.sh`、`backend.sh`、
 > Release 页面：<https://github.com/DonTenD/packet-forward/releases/tag/v0.1.4>
 > 下载 `pf-0.1.4.zip`（128,251 B），请用上表完整 SHA-256 校验。
 > 不要用版本号或文件大小作为唯一身份；同一版本可能存在多个不同哈希的历史 ZIP。
+
+> **身份权威**：上表为正式发布身份摘要；项目内唯一权威表为工作区 `docs/STATUS.md`（`docs/` 不在本 Git 仓库内）。tag / commit / 资产三者的核实记录见 `docs/audit/PHASE0_1_REMOTE_RELEASE_IDENTITY.md`。
+> **本地同名文件警告**：工作区可能存在另一个同名 `pf-0.1.4.zip`（**128,657 B / `7adced4de11ca842e110e04d365f74803b3bc6a1ec396ef69cae37c6fb31d159`**，含未发布的 F-01 修复）。它**不是** Release 资产，**不得**用于校验、分发或代表 v0.1.4。
+> **F-01 披露**：正式 v0.1.4 不包含 F-01（双 Hook 启动门禁）。其行为与修复后源码的差异见 §3.2「版本边界」。
