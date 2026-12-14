@@ -110,11 +110,16 @@ x86_64 模拟器（两段式）：
 
 `verify:true` 时：
 
-- 请求：调用前后对入参做 FNV-1a，打印 `in_same=1`；
-- 响应：调用前后对输入帧做 FNV-1a，打印 `frame_same=1`；
-- 两者都打印 `returned_is_orig=1`。
+- 请求：调用前后对入参做 FNV-1a，打印 `in_same=1`（真实比较）；
+- 响应：调用前后对输入帧做 FNV-1a，打印 `frame_same=1`（真实比较）。
+
+> **不再输出** 旧字段 `returned_is_orig`（那是无条件常量，B.5/F-08 已删）。
+> 返回值按设计就是原函数的返回值（`return out;`），无法也不需要在日志里“再比较”一次。
 
 这只证明 **Hook 自身没有改数据**，不等于"与不装模块逐字节一致"。
+
+> **日志隐私（F-09）**：`evt=` 行只记元数据（方向/seq/tid/长度/入队结果/事件 id），
+> **不打印 payload 前缀**（也不打印十六进制）；`VERIFY` 行只含长度与 FNV 哈希。
 
 ### 3.4 帧头识别
 
@@ -157,10 +162,13 @@ x86_64 模拟器（两段式）：
 | 结果 | 是否重试 |
 |---|---|
 | 收到 HTTP 2xx | 否（成功） |
-| 连接失败 / 一个 body 字节都没发出 | 重试 **1 次** |
-| 等待响应超时 / 连接重置 / 响应非法 / 发送中途失败 | **不重试**（可能已送达） |
+| 连接失败 / **连请求头都未发出**（`bytes_sent==0`） | 重试 **1 次** |
+| 等待响应超时 / 连接重置 / 响应非法 / 发送中途失败（`bytes_sent>0`） | **不重试**（可能已送达） |
 | 地址不是数字 IP（`dns_failed`） | 不重试 |
 | URL 非法（`bad_url`） | **重试 1 次**（已知问题 Q-06，未修复） |
+
+> `bytes_sent` 统计的是**已交给内核的完整请求字节（请求头 + 正文）**，不是仅正文；
+> 因此“重试”的充要条件是连接未建立或一个**请求字节**都未发出，而非“正文未发出”。
 
 - 语义：**只有能证明未送达时才 at-least-once，其余 at-most-once**；**不是 exactly-once**。
 - 重试间隔 100 ms。
@@ -228,12 +236,13 @@ WebUI / backend.sh save
 | `enable` | 关闭时模块完全惰性 |
 | `packetNotifier` | **只接受数字 IP**：IPv4 或 `[IPv6]:port`；域名会在请求期 `dns_failed` |
 | `protocol` | `ura`（裸 msgpack）/ `v1`（带 `X-Cap-*` 头） |
-| `maxBytes` | 第二道闸门（先命中 2 MiB 槽位） |
-| `timeoutMs` | **单次请求总预算**（`<=0` 按 1 ms） |
-| `logFirst` | 前 N 条事件日志（默认 8，上限 64，0 关闭） |
+| `maxBytes` | 第二道闸门（先命中 2 MiB 槽位）。**缺失** → 默认 `8388608`；**显式 `0` → 禁止转发**（保留 0，不会换成默认值）；`1..8388608` → 原值；`> 8388608` → 钳制 `8388608`；负数/非数字/超出 int64 → **整份配置无效**（idle） |
+| `timeoutMs` | **单次请求总预算**：`0` 按 1 ms；负数/非数字回落默认 `5000`；超过 `60000` 钳制为 `60000` |
+| `logFirst` | 前 N 条**事件元数据**日志（默认 8，上限 64，0 关闭；不含 payload） |
 | `verify` | 只读自检（逐事件日志 + FNV，有额外成本） |
 
 > `queueDepth` 仅为兼容字段，**不生效**；队列容量固定为 8。
+> **配置边界**：`pf.json` 超过 **128 KiB** 时**整份判定无效**（静默截断已被禁止）：模块保持 idle（不装 Hook、不转发），logcat 打印 `config rejected (config-too-large)`。`packetNotifier` 只允许可打印 ASCII——含控制字符或空格会被判为无效并清空（`config rejected (notifier-charset)`）。`maxBytes` 为负数/非数字/超出 int64 时同样整份无效（`config rejected (max-bytes-invalid)`）；而 `maxBytes: 0` 是**有效值**：模块照常装 Hook 并输出 `ready`，但**不转发任何 payload**。
 
 ### 5.4 命令行配置
 
@@ -263,7 +272,7 @@ su -c 'sh /data/adb/modules/pf_ura_forward/backend.sh status'
 
 ### 5.7 接收端
 
-本仓库不包含接收端实现。接收端需自行提供，监听：
+本仓库仅包含一个**最小参考接收端** `tools/receiver.mjs`（Node，URA 兼容；用法 `node packet-forward/tools/receiver.mjs [port]`，默认端口 4693，监听 `0.0.0.0`）。落盘目录是**相对进程当前工作目录**的 `packet-forward/captures/`（脚本内固定写相对路径、**不**解析脚本自身位置）：按上述用法从仓库的**父目录**启动时，文件才落在本仓库的 `captures/`；从其它目录启动则会在那里新建 `<当前目录>/packet-forward/captures/`。每条报文存为 `<序号>-<req|resp|other>.msgpack`，并向前述目录的 `index.log` 追加“方法/URL/字节数/pair-id + 前 48 B 十六进制 + 前 64 B 可打印字符 + 全部请求头”，同时打印到 stdout。生产环境请自行替换。生产部署的接收端需自行提供，监听：
 
 - `POST /notify/request`
 - `POST /notify/response`
@@ -325,14 +334,14 @@ ZIP 根目录应为模块布局：`module.prop`、`service.sh`、`backend.sh`、
 
 ### 6.4 测试
 
-测试源码不随本仓库公开；本仓库只包含生产构建所需文件。开发者可在本地自行维护测试。
+主机侧测试源码与脚本**随本仓库公开**（`tests/` 下的 `.cpp`/`.h`/`.mjs`/`.sh`），用系统 `g++`/`clang++` 或 `sh` 直接编译执行，无构建系统依赖；运行产物（`*.log`、`*.txt`、`.sandbox*` 沙箱）**不公开**，由 `.gitignore` 排除。设备侧测试需自备 arm64 设备与 NDK 手工编译（见各文件头注释）。
 
 ### 6.5 独立构建边界
 
 - **构建**只依赖 NDK；`Android.mk` 的源码全部在 `jni/` 内。
 - **打包**只依赖 7-Zip 与 `dist/`。
-- 本仓库**只包含生产构建与运行所需文件**；`tests/`、`tools/`、`docs/`、抓包、审计报告、设备配置均不公开。
-- 本仓库不包含 `deploy.sh`/`verify-readonly.sh`；安装/配置请按 §5 手工执行。
+- 本仓库包含**生产构建与运行所需文件**，以及**已批准的测试源码、测试脚本与开发工具**；`docs/`、审计报告、抓包、运行日志、设备配置均不公开。
+- `tools/` 公开 `receiver.mjs`（参考接收端）与 `verify-readonly.sh`（判定 Hook 是否改动了输入/帧的自检脚本；**所谓“只读”指被验证的 Hook 不改 payload，不是脚本本身无副作用**）：`--check-log <file>` 为纯离线判定（只读给定日志，无副作用）；不带参数时走**设备流程且会改动环境**——改写 `work/temp/pf.json`（置 `verify=true`、`logFirst=4`）、`adb push` 到 `/data/local/tmp/pf.json`（并 `chmod 0644`）、`adb logcat -c` **清空设备日志缓冲**、`am force-stop` 后冷启动游戏并等待约 70 s，主机侧还会建临时日志文件后删除；退出码 0/1/2。`tools/deploy.sh` 因已知缺陷（F-03）**不随仓库公开**，安装/配置请按 §5 手工执行。
 
 ### 6.6 修改目标包名（非默认场景）
 
