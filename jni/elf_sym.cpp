@@ -1,5 +1,6 @@
 #include "elf_sym.h"
 #include "log.h"
+#include <cstdio>
 #include <cstring>
 #include <elf.h>
 
@@ -9,6 +10,9 @@ namespace {
 ElfStatus g_status = ElfStatus::ok;
 
 inline void set_status(ElfStatus s) { g_status = s; }
+
+// program header 数量上限（既有行为：> 64 一律拒绝）
+constexpr int kMaxPhnum = 64;
 
 struct Load {
     uintptr_t begin;
@@ -45,16 +49,82 @@ bool fully_mapped(const View& v, uintptr_t ptr, size_t len, uint32_t need_flags 
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// [B.6.1] F-26：解引用 ELF header / program header 表之前的**映射范围证明**
+//
+//   `base` 来自 dl_iterate_phdr 或 /proc/self/maps；两者都不保证 e_phoff / e_phnum 可信。
+//   在读取任何字段前，先证明目标字节区间落在**同一个可读映射**内：
+//     * 加法先用无符号 64 位判回绕，绝不让回绕后的“小地址”通过检查；
+//     * 乘法在调用方先限住 e_phnum ≤ kMaxPhnum(64)、e_phentsize == sizeof(Elf64_Phdr)，
+//       因此 phsize ≤ 3584 B 不会溢出（仍用 64 位计算，保留上界判断）；
+//     * 无法确认（无 /proc/self/maps）→ fail-closed（bad_header），**绝不盲读**。
+//   代价：每次 build_view 多读一遍 /proc/self/maps（启动期 11 个符号 + 1 次 exec range）。
+// ---------------------------------------------------------------------------
+#ifndef PF_TEST_RANGE_PROVIDER
+bool maps_range_readable(uintptr_t addr, size_t len) {
+    if (len == 0) return false;
+    if (addr > UINTPTR_MAX - len) return false;              // 区间回绕
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long b = 0, e = 0;
+        char perms[5] = {0};
+        if (sscanf(line, "%lx-%lx %4s", &b, &e, perms) != 3) continue;
+        if (perms[0] != 'r') continue;
+        const uintptr_t mb = static_cast<uintptr_t>(b);
+        const uintptr_t me = static_cast<uintptr_t>(e);
+        if (mb >= me) continue;
+        if (addr >= mb && addr + len <= me) { ok = true; break; }
+    }
+    fclose(f);
+    return ok;
+}
+
+#define PF_RANGE_READABLE(a, l) maps_range_readable((a), (l))
+#else
+// 仅主机测试（Windows 无 /proc/self/maps）：同一契约的替身（测试侧用 VirtualQuery 判定范围）。
+// 生产构建不定义该宏 → 上面的真实 maps 实现生效。
+extern "C" int pf_test_range_readable(uintptr_t addr, size_t len);
+#define PF_RANGE_READABLE(a, l) (pf_test_range_readable((a), (l)) != 0)
+#endif
 
 bool build_view(void* base, View& v) {
-    auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
-    if (!eh || eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-        eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum <= 0 || eh->e_phnum > 64) {
+    // [B.6.1] F-26 步骤 1：先证明 ELF header（含 e_phoff 字段本身）可读，
+    //   否则下面读 eh->e_phoff 就可能直接越界（即使 base 首字节刚好可读）。
+    if (!base) { set_status(ElfStatus::bad_header); return false; }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    if (!PF_RANGE_READABLE(base_addr, sizeof(Elf64_Ehdr))) {
         set_status(ElfStatus::bad_header);
         return false;
     }
+    auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum <= 0 || eh->e_phnum > kMaxPhnum) {
+        set_status(ElfStatus::bad_header);
+        return false;
+    }
+    // [B.6.1] F-26 步骤 2：program header 表的**整段**必须落在同一可读映射内。
+    //   上界已由上面的 e_phnum/phentsize 检查限定（≤ 64×56），乘法不会溢出；
+    //   base + e_phoff 用 64 位无符号判定回绕。
+    const unsigned long long phoff = static_cast<unsigned long long>(eh->e_phoff);
+    const unsigned long long phsize =
+        static_cast<unsigned long long>(eh->e_phnum) * static_cast<unsigned long long>(eh->e_phentsize);
+    if (phoff > static_cast<unsigned long long>(UINTPTR_MAX) ||
+        phsize > static_cast<unsigned long long>(UINTPTR_MAX) ||
+        static_cast<unsigned long long>(base_addr) >
+            static_cast<unsigned long long>(UINTPTR_MAX) - phoff) {
+        set_status(ElfStatus::bad_header);          // 加法/乘法越界
+        return false;
+    }
+    const uintptr_t pht = base_addr + static_cast<uintptr_t>(phoff);
+    if (!PF_RANGE_READABLE(pht, static_cast<size_t>(phsize))) {
+        set_status(ElfStatus::bad_header);          // 表落在不可读/不完整映射
+        return false;
+    }
     v.base = base;
-    v.ph = reinterpret_cast<const Elf64_Phdr*>(reinterpret_cast<uintptr_t>(base) + eh->e_phoff);
+    v.ph = reinterpret_cast<const Elf64_Phdr*>(pht);
     v.phnum = eh->e_phnum;
 
     uintptr_t dyn_addr = 0;
@@ -167,11 +237,23 @@ void* lookup_sysv(const View& v, const char* name, size_t* count_out) {
 }
 
 // DT_GNU_HASH: [nbuckets][symoffset][bloom_size][bloom_shift][bloom...][buckets...][chain...]
+//
+// [B.3] 头部字段的边界约束（全部在**任何除法/取模/指针运算**之前完成）：
+//   * nbuckets == 0 → 后面 `h % nbuckets` 非法 → bad_hash
+//   * bloom_size(maskwords) == 0 → `(h/64) % maskwords` 除零（SIGFPE）→ bad_hash
+//   * maskwords > 4096 → 异常膨胀的头部，直接拒绝（上限与 elf 符号表规模量级一致）
+//   * hdr = 16 + 8*maskwords + 4*nbuckets：maskwords ≤ 4096 且 nbuckets 为 uint32，
+//     在 64-bit size_t（本模块只构建 arm64-v8a / x86_64）下不会溢出；
+//     即使取到巨大值，下一行的 fully_mapped() 也会把它与真实映射比对而拒绝。
+//   * 后续 `(idx - symoffset)` 已先转 size_t 再乘 4，chain 指针每次读取前都重新 fully_mapped 校验。
 void* lookup_gnu(const View& v, const char* name) {
     if (!fully_mapped(v, v.gnu_hash, 16)) { set_status(ElfStatus::bad_hash); return nullptr; }
     auto* g = reinterpret_cast<const uint32_t*>(v.gnu_hash);
     uint32_t nbuckets = g[0], symoffset = g[1], maskwords = g[2];
-    if (!nbuckets || maskwords > 4096) { set_status(ElfStatus::bad_hash); return nullptr; }
+    if (!nbuckets || maskwords == 0 || maskwords > 4096) {
+        set_status(ElfStatus::bad_hash);
+        return nullptr;
+    }
     size_t hdr = 16ull + 8ull * maskwords + 4ull * nbuckets;
     if (!fully_mapped(v, v.gnu_hash, hdr)) { set_status(ElfStatus::bad_hash); return nullptr; }
     auto* bloom = reinterpret_cast<const Elf64_Xword*>(v.gnu_hash + 16);

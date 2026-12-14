@@ -1,8 +1,11 @@
 #pragma once
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "array_check.h"   // kMaxPayloadBytes：maxBytes 的硬上限（8 MiB）
 
 namespace pf {
 
@@ -11,17 +14,50 @@ namespace pf {
 constexpr int kLogFirstDefault = 8;
 constexpr int kLogFirstMax = 64;
 
+// ---------------------------------------------------------------------------
+// B.1：配置解析边界（fail-closed）
+//   * 配置文件 > kConfigBytesMax → 整份无效（禁止静默截断后继续解析）
+//   * timeoutMs：非法/负值 → 默认；> kTimeoutMsMax → 钳制（不因此回退整份配置）；0 保留
+//   * maxBytes：**缺失 → 默认 8388608；显式 0 → 保留 0（禁止转发）**；1..8 MiB → 原值；
+//                > 8 MiB → 钳制 8 MiB；负数/非数字/超出 int64 → 整份无效（绝不回落默认）
+//   * notifier：只允许可打印 ASCII（拒绝控制字符/空格 → 防请求头注入与日志行伪造）
+// 详见 docs/audit/PHASE_B1_CONFIG_HARDENING.md、PHASE_B1_1_MAXBYTES_ZERO_FIX.md
+// ---------------------------------------------------------------------------
+constexpr size_t kConfigBytesMax = 128 * 1024;
+constexpr uint32_t kTimeoutMsDefault = 5000;
+constexpr uint32_t kTimeoutMsMax = 60000;
+constexpr uint32_t kMaxBytesDefault = 8 * 1024 * 1024;   // == kMaxPayloadBytes
+
+// 配置被拒的原因（供调用方记录日志；none 表示未被拒）
+enum class ConfigError : uint8_t {
+    none = 0,
+    too_large = 1,       // 文件超过 kConfigBytesMax
+    bad_notifier = 2,    // notifier 含不可打印字符或空格
+    bad_max_bytes = 3,   // maxBytes 为负数/非数字/超出 int64（B.1.1）
+};
+
+constexpr const char* config_error_name(ConfigError e) {
+    switch (e) {
+        case ConfigError::none: return "none";
+        case ConfigError::too_large: return "config-too-large";
+        case ConfigError::bad_notifier: return "notifier-charset";
+        case ConfigError::bad_max_bytes: return "max-bytes-invalid";
+    }
+    return "?";
+}
+
 struct Config {
     bool enable = false;
     char notifier[256] = {0};
     char protocol[8] = "ura";     // "ura"（裸 msgpack）| "v1"（带 X-Cap-* 头）
     bool requests = true;
     bool responses = true;
-    uint32_t max_bytes = 8 * 1024 * 1024;
-    uint32_t queue_depth = 32;
-    uint32_t timeout_ms = 5000;
-    int log_first = kLogFirstDefault;  // 前 N 个事件把 88 字节帧头打进 logcat（0..kLogFirstMax）
+    uint32_t max_bytes = kMaxBytesDefault;
+    uint32_t queue_depth = 32;    // 兼容字段：解析但从不使用（队列容量为编译期 kSlots）
+    uint32_t timeout_ms = kTimeoutMsDefault;
+    int log_first = kLogFirstDefault;  // 最多记录前 N 条事件元数据（0=关闭；每进程饱和预算、跨方向共享）；不输出 payload 内容
     bool verify = false;          // 只读自检：输入/输出哈希、返回值透传
+    ConfigError error = ConfigError::none;  // B.1：配置被拒原因（none = 未被拒）
 };
 
 namespace detail {
@@ -55,12 +91,88 @@ inline bool get_bool(const char* js, const char* key, bool def) {
     return def;
 }
 
+// B.1：严格十进制解析（不产生 UB，不把负数截断成巨大无符号数）
+//   * 只接受 [+-]?[0-9]+，其后必须是 JSON 分隔符（"3000abc"/"1.5" 一律非法）
+//   * ERANGE：正溢出 → too_large（供上层钳制）；负溢出 → invalid
+enum class NumParse : uint8_t { invalid = 0, ok = 1, too_large = 2 };
+
+inline bool is_num_delim(char c) {
+    return c == 0 || c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' ||
+           c == '\r' || c == '\n' || c == '/';
+}
+
+inline NumParse parse_int64(const char* p, int64_t* out) {
+    if (!p || !*p || !out) return NumParse::invalid;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = strtoll(p, &end, 10);
+    if (end == p) return NumParse::invalid;
+    if (!is_num_delim(*end)) return NumParse::invalid;
+    if (errno == ERANGE) return (*p == '-') ? NumParse::invalid : NumParse::too_large;
+    *out = static_cast<int64_t>(v);
+    return NumParse::ok;
+}
+
+// 兼容字段 queueDepth：解析但从不使用；非法/负/超 UINT32 → 默认值（不再做无符号截断）
 inline uint32_t get_num(const char* js, const char* key, uint32_t def) {
     const char* p = find_key(js, key);
     if (!p) return def;
-    char* end = nullptr;
-    long v = strtol(p, &end, 10);
-    return (end && end != p) ? static_cast<uint32_t>(v) : def;
+    int64_t v = 0;
+    if (parse_int64(p, &v) != NumParse::ok) return def;
+    if (v < 0 || v > static_cast<int64_t>(UINT32_MAX)) return def;
+    return static_cast<uint32_t>(v);
+}
+
+// B.1.1：maxBytes 三态解析（缺失 / 显式值 / 非法）—— 不得把“缺失”与“显式 0”混谈
+//   * 字段缺失        → missing（调用方使用默认 kMaxBytesDefault = 8388608）
+//   * 显式 0          → ok，值 = 0（禁止转发；**不得**替换成默认值）
+//   * 1..kMaxPayloadBytes → ok，原值
+//   * > kMaxPayloadBytes（含 int64 内大数） → clamped = kMaxPayloadBytes
+//   * 负数 / 非数字 / 尾随垃圾 / 超出 int64（ERANGE） → invalid（整份配置判无效）
+enum class MaxBytesParse : uint8_t { missing = 0, ok = 1, clamped = 2, invalid = 3 };
+
+inline MaxBytesParse get_max_bytes(const char* js, uint32_t* out) {
+    if (!out) return MaxBytesParse::invalid;
+    const char* p = find_key(js, "maxBytes");
+    if (!p) return MaxBytesParse::missing;
+    int64_t v = 0;
+    const NumParse np = parse_int64(p, &v);
+    if (np == NumParse::too_large) return MaxBytesParse::invalid;   // 超出 int64
+    if (np != NumParse::ok || v < 0) return MaxBytesParse::invalid;
+    if (v > static_cast<int64_t>(kMaxPayloadBytes)) {
+        *out = kMaxPayloadBytes;
+        return MaxBytesParse::clamped;
+    }
+    *out = static_cast<uint32_t>(v);                                // 含显式 0
+    return MaxBytesParse::ok;
+}
+
+// B.1：timeoutMs（单次请求总预算）
+//   * 缺失/非数字/负数 → 默认值（负数绝不再被转成 4,294,967,291）
+//   * > kTimeoutMsMax（含正溢出）→ 钳制为 kTimeoutMsMax
+//   * 0 保留：http 层维持既有契约（≤0 ⇒ 1 ms 预算）
+inline uint32_t get_timeout_ms(const char* js, uint32_t def) {
+    const char* p = find_key(js, "timeoutMs");
+    if (!p) return def;
+    int64_t v = 0;
+    const NumParse np = parse_int64(p, &v);
+    if (np == NumParse::too_large) return kTimeoutMsMax;
+    if (np != NumParse::ok || v < 0) return def;
+    if (v > static_cast<int64_t>(kTimeoutMsMax)) return kTimeoutMsMax;
+    return static_cast<uint32_t>(v);
+}
+
+// B.1 / N-04（配置解析边界）：notifier 只允许可打印 ASCII 0x21..0x7E。
+//   拒绝控制字符（\r \n \t 等）与空格 → 防 HTTP 请求行/头注入与 pf.log 行伪造。
+//   责任边界：本处只校验“配置字符串的字符集”；URL 语义（host/port/base_path）与
+//   请求构造属 B.4（http.cpp 的 parse_url），不在此重复修改同一问题。
+inline bool notifier_charset_ok(const char* s) {
+    if (!s || !*s) return false;
+    for (const char* q = s; *q; ++q) {
+        const unsigned char c = static_cast<unsigned char>(*q);
+        if (c < 0x21 || c > 0x7e) return false;
+    }
+    return true;
 }
 
 // Q-03.1：logFirst 专用解析（不改变其它键的 get_num 行为）。
@@ -121,10 +233,10 @@ inline Config load_config(const char* pkg, const ConfigPaths* paths = nullptr) {
                 size_t n = strlen(line);
                 while (n && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
                 while (*line == ' ' || *line == '\t') memmove(line, line + 1, strlen(line));
-                if (strncmp(line, "http://", 7) == 0) {
+                if (strncmp(line, "http://", 7) == 0 && detail::notifier_charset_ok(line)) {
                     Config c;
                     c.enable = true;
-                    strncpy(c.notifier, line, sizeof(c.notifier) - 1);
+                    snprintf(c.notifier, sizeof(c.notifier), "%s", line);   // 总是 NUL 结尾
                     fclose(nf);
                     return c;
                 }
@@ -150,21 +262,54 @@ inline Config load_config(const char* pkg, const ConfigPaths* paths = nullptr) {
     }
     if (!f) return cfg;   // 没有配置 → 保持 enable=false（完全惰性）
 
-    static char js[128 * 1024];
-    size_t n = fread(js, 1, sizeof(js) - 1, f);
+    // B.1：大小门禁 —— 配置文件 > kConfigBytesMax 时整份无效（禁止静默截断后继续解析）
+    static char js[kConfigBytesMax + 1];
+    bool too_large = false;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long fsz = ftell(f);
+        too_large = (fsz < 0) || (static_cast<unsigned long>(fsz) > kConfigBytesMax);
+        if (!too_large) fseek(f, 0, SEEK_SET);
+    }
+    if (!too_large) {
+        const size_t n = fread(js, 1, kConfigBytesMax, f);
+        // 非 seekable 的兜底：读满上限后仍有数据 ⇒ 超限（仍然 fail-closed）
+        if (n == kConfigBytesMax && fgetc(f) != EOF) too_large = true;
+        else js[n] = 0;
+    }
     fclose(f);
-    js[n] = 0;
+    if (too_large) {
+        cfg.error = ConfigError::too_large;   // enable 保持 false → 不装 Hook、不转发
+        return cfg;
+    }
 
     cfg.enable = detail::get_bool(js, "enable", false);
     detail::get_str(js, "packetNotifier", cfg.notifier, sizeof(cfg.notifier));
     detail::get_str(js, "protocol", cfg.protocol, sizeof(cfg.protocol));
     cfg.requests = detail::get_bool(js, "requests", true);
     cfg.responses = detail::get_bool(js, "responses", true);
-    cfg.max_bytes = detail::get_num(js, "maxBytes", cfg.max_bytes);
+    cfg.max_bytes = kMaxBytesDefault;   // 先装默认值（字段缺失时即此值）
+    {
+        const detail::MaxBytesParse mbp = detail::get_max_bytes(js, &cfg.max_bytes);
+        if (mbp == detail::MaxBytesParse::invalid) {
+            // B.1.1：非法 maxBytes（负数/非数字/超出 int64）→ 整份无效。
+            // 绝不回落默认值（那会把未知上限放大到 8 MiB）。
+            cfg.notifier[0] = 0;
+            cfg.enable = false;
+            cfg.max_bytes = 0;   // 防御性：被拒时不允许任何 payload（enable=false 已阻断一切）
+            cfg.error = ConfigError::bad_max_bytes;
+            return cfg;
+        }
+    }
     cfg.queue_depth = detail::get_num(js, "queueDepth", cfg.queue_depth);
-    cfg.timeout_ms = detail::get_num(js, "timeoutMs", cfg.timeout_ms);
+    cfg.timeout_ms = detail::get_timeout_ms(js, cfg.timeout_ms);
     cfg.log_first = detail::get_log_first(js, cfg.log_first);
     cfg.verify = detail::get_bool(js, "verify", false);
+
+    // B.1 / N-04：notifier 字符集（控制字符/空格 → 视为无效配置并清空）
+    if (cfg.notifier[0] && !detail::notifier_charset_ok(cfg.notifier)) {
+        cfg.notifier[0] = 0;
+        cfg.error = ConfigError::bad_notifier;
+    }
     return cfg;
 }
 

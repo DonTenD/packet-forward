@@ -25,12 +25,41 @@ struct Url {
     std::string host;
     int port = 80;
     std::string base_path;
+    bool ipv6 = false;   // [B.4] 由括号写法识别，用于 Host 头加方括号
 };
+
+// [B.4] 严格端口解析（F-18）：十进制数字、完整消费、范围 1..65535。
+//   拒绝：空串 / 任何非数字（含 '+'/'-'/空格）/ 尾随垃圾 / 溢出（strtol ERANGE）/ 零。
+//   不使用 atoi：atoi 无错误检测、溢出为 UB，且会把 "4693abc" 当成 4693。
+bool parse_port(const char* s, size_t len, int* out) {
+    if (!s || !out || len == 0) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;   // 不接收符号/空白/垃圾
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end != s + len) return false;                 // 必须把 len 个字符全部消费
+    if (errno == ERANGE || v < 1 || v > 65535) return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+
+// [B.4] N-04（HTTP 层）：URL 的 host/base_path 会直接拼进请求行与 Host 头。
+//   配置层（B.1）已拒绝 `packetNotifier` 中的控制字符；这里是请求构造前的最后一道防线
+//   （也覆盖“直接调用 http_post”的路径）。只允许 0x21..0x7E（无空格/控制字符）。
+bool printable_ascii(const std::string& s) {
+    for (char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x21 || u > 0x7e) return false;
+    }
+    return true;
+}
 
 // Q-05.1：地址契约 = 数字 IP 字面量（IPv4/IPv6），**不发起 DNS**。
 //   支持 `[::1]:4693` 形式的 IPv6 括号写法；裸 IPv6 无括号时因端口歧义而拒绝。
 bool parse_url(const char* url, Url* out) {
-    if (!url || strncmp(url, "http://", 7) != 0) return false;
+    if (!url || !out || strncmp(url, "http://", 7) != 0) return false;
     const char* p = url + 7;
     const char* slash = strchr(p, '/');
     std::string hostport = slash ? std::string(p, slash - p) : std::string(p);
@@ -39,10 +68,13 @@ bool parse_url(const char* url, Url* out) {
         size_t close = hostport.find(']');
         if (close == std::string::npos) return false;
         out->host = hostport.substr(1, close - 1);
+        out->ipv6 = true;
         if (close + 1 == hostport.size()) {
             out->port = 80;
         } else if (hostport[close + 1] == ':') {
-            out->port = atoi(hostport.c_str() + close + 2);
+            if (!parse_port(hostport.c_str() + close + 2, hostport.size() - (close + 2),
+                            &out->port))
+                return false;
         } else {
             return false;
         }
@@ -50,14 +82,18 @@ bool parse_url(const char* url, Url* out) {
         size_t colon = hostport.rfind(':');
         if (colon != std::string::npos) {
             out->host = hostport.substr(0, colon);
-            out->port = atoi(hostport.c_str() + colon + 1);
+            if (!parse_port(hostport.c_str() + colon + 1, hostport.size() - (colon + 1),
+                            &out->port))
+                return false;
         } else {
             out->host = hostport;
             out->port = 80;
         }
     }
     if (out->base_path == "/") out->base_path.clear();
-    return !out->host.empty() && out->port > 0 && out->port < 65536;
+    if (out->host.empty() || !printable_ascii(out->host)) return false;
+    if (!printable_ascii(out->base_path)) return false;   // N-04：防请求行注入
+    return out->port > 0 && out->port < 65536;
 }
 
 // ---- Q-05.1：单调时钟 + 单次请求的绝对 deadline ----
@@ -126,9 +162,12 @@ int connect_deadline(const std::string& host, int port, const Deadline& dl) {
     return -1;
 }
 
-// 严格解析状态行："HTTP/1.x SP 3DIGIT"，行尾必须 CRLF（或单独 LF）
+// 严格解析状态行："HTTP/1.x SP 3DIGIT"，第 12 字节（下标 12）必须是 SP 或 CR。
+// [B.4] 输入契约（F-19）：`buf` 至少有 `len` 字节可读，**不要求** NUL 终止。
+//   因此长度门禁必须覆盖下标 12（即 len >= 13），不得依赖调用者的额外前提。
 bool parse_status_line(const char* buf, size_t len, int* status_out) {
-    if (len < 12) return false;                       // "HTTP/1.1 200\r\n"
+    if (!buf || !status_out) return false;
+    if (len < 13) return false;                       // "HTTP/1.1 200\r" 已是 13 字节
     if (strncmp(buf, "HTTP/1.", 7) != 0) return false;
     if (buf[7] < '0' || buf[7] > '9') return false;
     if (buf[8] != ' ') return false;
@@ -169,10 +208,20 @@ HttpResult http_post(const char* base_url, const char* path, const uint8_t* body
     }
 
     char head[512];
+    // [B.4] IPv6 字面量在 Host 头中必须加方括号（F-17）；IPv4 保持 `a.b.c.d:port` 不变。
+    //   复用 parse_url 的括号识别结果（u.ipv6），不重复实现地址解析。
+    char host_hdr[80];
+    const int host_n = snprintf(host_hdr, sizeof(host_hdr), u.ipv6 ? "[%s]:%d" : "%s:%d",
+                                u.host.c_str(), u.port);
+    if (host_n <= 0 || static_cast<size_t>(host_n) >= sizeof(host_hdr)) {
+        close(fd);
+        res.outcome = HttpOutcome::send_failed;
+        return res;
+    }
     int n = snprintf(head, sizeof(head),
-                     "POST %s%s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/x-msgpack\r\n"
+                     "POST %s%s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-msgpack\r\n"
                      "Content-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
-                     u.base_path.c_str(), path, u.host.c_str(), u.port, len,
+                     u.base_path.c_str(), path, host_hdr, len,
                      extra_headers ? extra_headers : "", extra_headers ? "\r\n" : "");
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(head)) {
         close(fd);
@@ -265,3 +314,28 @@ HttpResult http_post(const char* base_url, const char* path, const uint8_t* body
     return res;
 }
 }  // namespace pf
+
+// ---------------------------------------------------------------------------
+// [B.4] 仅主机测试（-DPF_TEST_HTTP_INTERNALS）；**生产构建不编译**。
+//   目的：直接验证内部纯函数（不经 socket），包括 parse_status_line 的输入长度契约。
+//   与既有 PF_TEST_SEND / PF_TEST_MPROTECT 等注入点同一风格。
+// ---------------------------------------------------------------------------
+#ifdef PF_TEST_HTTP_INTERNALS
+namespace pf {
+namespace test {
+bool parse_status_line_for_test(const char* buf, size_t len, int* status) {
+    return parse_status_line(buf, len, status);
+}
+bool parse_url_for_test(const char* url, char* host, size_t host_cap, int* port, char* base_path,
+                        size_t base_cap, bool* ipv6) {
+    Url u;
+    if (!parse_url(url, &u)) return false;
+    if (host && host_cap) snprintf(host, host_cap, "%s", u.host.c_str());
+    if (port) *port = u.port;
+    if (base_path && base_cap) snprintf(base_path, base_cap, "%s", u.base_path.c_str());
+    if (ipv6) *ipv6 = u.ipv6;
+    return true;
+}
+}  // namespace test
+}  // namespace pf
+#endif

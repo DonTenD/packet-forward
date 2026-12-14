@@ -5,12 +5,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-static void pf_trace(const char* what, const char* arg) {
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf), "%d %s %s\n", getpid(), what, arg ? arg : "");
-    int fd = open("/data/local/tmp/pf-entry.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd >= 0) { ssize_t w = write(fd, buf, n); (void)w; close(fd); }
-}
+// [B.5] F-20：删除调试落盘 `pf_trace`（写 /data/local/tmp/pf-entry.log，0644、内容为 pid+进程名）；
+//   生产路径已无任何调用者，且该类落盘属不必要的信息面。
 
 #include <dlfcn.h>
 #include <link.h>
@@ -48,10 +44,13 @@ const char* kPackages[] = {"com.bilibili.umamusu"};
 pf::Il2CppApi g_api;
 pf::Ring g_ring;
 pf::Config g_cfg;
-// H-05：转发开关与权限降级状态。安装阶段一次性设定，运行期只读。
+// H-05：转发开关。安装阶段一次性设定，运行期只读。
 // 注意：Hook 可能已经生效；关闭转发不等于卸载 Hook，也不得清 orig / 释放 trampoline。
 std::atomic<bool> g_forward_enabled{false};
-std::atomic<bool> g_protection_degraded{false};
+// [B.5] B-N1：删除只写不读的 `g_protection_degraded`（死状态；降级信息已完整写入
+//   `protection=degraded` 日志与 pf.log，无需额外的内存标志）。
+// [B.5] N-03：v1 头截断告警的一次性预算（避免每事件刷屏）。
+std::atomic<uint32_t> g_hdr_trunc{0};
 char g_pkg[128] = {0};
 // Q-03.1：Hook 日志限频状态改为原子（无锁），避免并发 Hook 的普通变量数据竞争。
 //   g_logged              ：evt 日志的饱和预算（最多 kLogFirstMax 条/进程）
@@ -179,12 +178,11 @@ void record(pf::Dir dir, void* payload, const char* id, uint32_t frame_len) {
     pf::PushResult pr = g_ring.push_ex(dir, seq, has_id ? id : nullptr, now_ms(), tid, frame_len, p, n);
     // Q-03.1：原子饱和预算；并发下"至多 logFirst 条"，计数不会超过上限。
     if (pf::claim_log_budget(g_logged, log_first_budget())) {
-        char head[97] = {0};
-        uint32_t hn = n < 96 ? n : 96;
-        memcpy(head, p, hn);
-        for (uint32_t i = 0; i < hn; ++i) if (head[i] < 0x20 || head[i] > 0x7e) head[i] = '.';
-        LOGI("evt%s seq=%u tid=%u len=%u push=%d id=%s head=%s", dir == pf::DIR_REQ ? "=REQ" : "=RSP",
-             seq, tid, n, static_cast<int>(pr), has_id ? id : "-", head);
+        // [B.5] F-09：**只记元数据**（方向/序号/线程/长度/入队结果/事件 id），
+        //   不再打印 payload 前缀（连十六进制也不输出）。`id` 来自帧头（base64 文本），
+        //   属协议元数据，不是业务明文；解析失败时为 "-"。
+        LOGI("evt%s seq=%u tid=%u len=%u push=%d id=%s", dir == pf::DIR_REQ ? "=REQ" : "=RSP",
+             seq, tid, n, static_cast<int>(pr), has_id ? id : "-");
     }
 }
 
@@ -199,9 +197,11 @@ void* hook_compress(void* request_data) {
 
     if (g_cfg.verify) {
         uint64_t in_hash2 = fnv1a(in, in_len);
-        LOGI("VERIFY req  in_len=%u in_same=%d in_hash=%016llx returned_is_orig=1",
-             in_len, in_hash == in_hash2 ? 1 : 0,
-             static_cast<unsigned long long>(in_hash));
+        // [B.5] F-08：删除常量字段 `returned_is_orig=1`（原本无条件打印，无任何比较）。
+        //   `in_same` 是**真实比较**（调用前后对同一输入做 FNV-1a）；返回值本身按设计
+        //   就是 orig 的返回值（`return out;`），无法也不应“再比较”一次。
+        LOGI("VERIFY req  in_len=%u in_same=%d in_hash=%016llx", in_len,
+             in_hash == in_hash2 ? 1 : 0, static_cast<unsigned long long>(in_hash));
     }
     if (!g_forward_enabled.load(std::memory_order_acquire)) return out;
     char id[17] = {0};
@@ -223,9 +223,9 @@ void* hook_decompress(void* response_data) {
     void* out = orig(response_data);
     if (g_cfg.verify) {
         uint64_t frame_hash2 = fnv1a(fp, flen);
-        LOGI("VERIFY resp frame_len=%u frame_same=%d frame_hash=%016llx returned_is_orig=1",
-             flen, frame_hash == frame_hash2 ? 1 : 0,
-             static_cast<unsigned long long>(frame_hash));
+        // [B.5] F-08：同上，删除常量字段；`frame_same` 是真实比较（调用前后对输入帧做 FNV-1a）。
+        LOGI("VERIFY resp frame_len=%u frame_same=%d frame_hash=%016llx", flen,
+             frame_hash == frame_hash2 ? 1 : 0, static_cast<unsigned long long>(frame_hash));
     }
     if (!g_forward_enabled.load(std::memory_order_acquire)) return out;
     record(pf::DIR_RESP, out, has ? id : nullptr, flen);
@@ -244,7 +244,10 @@ void* sender_thread(void*) {
 
         char hdrs[320] = {0};
         if (strcmp(g_cfg.protocol, "v1") == 0) {
-            snprintf(hdrs, sizeof(hdrs),
+            // [B.5] N-03：检查 snprintf 返回值。截断/失败时**不发送**该事件（按发送失败计数，
+            //   不进入重试路径）。最坏情况（id 16 字符、seq/ts 取 uint64 上限）实测 259 B < 320 B，
+            //   因此正常路径的字节完全不变。
+            const int hn = snprintf(hdrs, sizeof(hdrs),
                      "X-Cap-Version: 1\r\nX-Cap-Direction: %s\r\nX-Cap-Event-Id: %08x-%llu-%u-%s\r\n"
                      "X-Cap-Seq: %llu\r\nX-Cap-Time-Ms: %llu\r\nX-Cap-Frame-Len: %u\r\n"
                      "X-Cap-Abi: arm64-v8a\r\n%s%s",
@@ -255,6 +258,14 @@ void* sender_thread(void*) {
                      static_cast<unsigned long long>(++g_seq[2 + meta.dir]),
                      static_cast<unsigned long long>(meta.ts_ms), meta.frame_len,
                      meta.has_id ? "X-Cap-Pair-Id: " : "", meta.has_id ? meta.id : "");
+            if (hn <= 0 || static_cast<size_t>(hn) >= sizeof(hdrs)) {
+                ++failed[meta.dir];
+                if (pf::claim_log_budget(g_hdr_trunc, 1)) {
+                    LOGW("v1 header truncated (%d >= %zu), event skipped without sending", hn,
+                         sizeof(hdrs));
+                }
+                continue;
+            }
         }
         const char* path = meta.dir == pf::DIR_REQ ? "/notify/request" : "/notify/response";
         pf::HttpResult r = pf::http_post(g_cfg.notifier, path, buf, len, hdrs[0] ? hdrs : nullptr,
@@ -377,6 +388,10 @@ static void* il2cpp_base_from_maps() {
     while (maps_next(f, &m)) {
         if (m.offset != 0) continue;
         if (!strstr(m.path, "libil2cpp.so")) continue;
+        // [B.5] F-27：读 ELF magic 前先确认该映射**可读**且至少 4 字节，
+        //   避免在不可读/极小映射上取指（SIGSEGV）。不可读则跳过，继续找下一个映射。
+        if (m.perms[0] != 'r') continue;
+        if (m.end <= m.begin || (m.end - m.begin) < 4) continue;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(m.begin);
         if (p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
             base = reinterpret_cast<void*>(m.begin);
@@ -415,6 +430,10 @@ void* open_il2cpp() {
 
 void* capture_thread(void*) {
     g_cfg = pf::load_config(g_pkg);
+    if (g_cfg.error != pf::ConfigError::none) {
+        // B.1：配置被拒（过大 / notifier 字符集）→ 不装 Hook、不转发；原因可观测
+        LOGW("config rejected (%s)", pf::config_error_name(g_cfg.error));
+    }
     if (!g_cfg.enable) { LOGI("config enable=false, idle"); return nullptr; }
     if (!g_cfg.notifier[0]) {
         // 注意：不要只提示 notifier.txt（生产环境读不到它）；真正的配置源是 service.sh 生成的镜像
@@ -518,7 +537,6 @@ void* capture_thread(void*) {
     void* const orig_c = orig_compress.load(std::memory_order_acquire);
     void* const orig_d = orig_decompress.load(std::memory_order_acquire);
     if (!plan.any_installed) { LOGE("no hook installed, idle"); return nullptr; }
-    g_protection_degraded.store(plan.degraded, std::memory_order_release);
     flog("hooked compress=%p decompress=%p orig=%p/%p", c, d, orig_c, orig_d);
 
     // F-01：正常启动的**唯一**条件是「双 Hook 全部 installed」（plan.start_sender）。
@@ -539,7 +557,7 @@ void* capture_thread(void*) {
             flog("protection=partial hooks=compress:%d,decompress:%d reason=partial-install",
                  static_cast<int>(oc), static_cast<int>(od));
         } else {
-            // 不可达：!any_installed 已在上面返回。防御性兵底：绝不开转发。
+            // 不可达：!any_installed 已在上面返回。防御性兜底：绝不开转发。
             LOGE("install plan indeterminate: forwarding disabled");
             flog("protection=unknown hooks=compress:%d,decompress:%d reason=indeterminate",
                  static_cast<int>(oc), static_cast<int>(od));
@@ -562,7 +580,7 @@ void* capture_thread(void*) {
     return nullptr;
 }
 
-// 统一入口：正常 Zygisk 路径（Module::postAppSpecialize）与 x86_64 payload 路径（pf_start）共用
+// 统一入口：正常 Zygisk 路径（Module::postAppSpecialize）与 x86_64 payload 路径（pf_payload_ctor）共用
 static std::atomic<bool> g_started{false};
 
 static void start_capture(const char* pkg) {
@@ -604,7 +622,6 @@ public:
         api_ = api;
         env_ = env;
         LOGI("onLoad api=%p env=%p", api, env);
-        pf_trace("onLoad", "");
     }
 
     void preAppSpecialize(AppSpecializeArgs* args) override {
@@ -612,7 +629,6 @@ public:
         if (!args->nice_name) { LOGI("preApp: nice_name=null"); return; }
         const char* name = env_->GetStringUTFChars(args->nice_name, nullptr);
         LOGI("preApp nice=%s", name ? name : "(null)");
-        pf_trace("preApp", name ? name : "(null)");
         for (const char* p : kPackages) {
             if (name && strcmp(name, p) == 0) { strncpy(g_pkg, p, sizeof(g_pkg) - 1); g_matched = true; break; }
         }
@@ -633,33 +649,11 @@ private:
 
 }  // namespace
 
-// ---- 供 x86_64 引导入口（zygisk/x86_64.so）加载本 so 后调用 ------------------------
-// 只在“被 dlopen 成 payload”时用到；正常 Zygisk 直接加载的路径不会调它。
-// 通过环境变量 PF_PKG（引导入口 setenv）或 /proc/self/cmdline 获取包名。
-extern "C" __attribute__((visibility("default"))) void pf_start(void) {
-    char pkg[128] = {0};
-    const char* env = getenv("PF_PKG");
-    if (env && *env) snprintf(pkg, sizeof(pkg), "%s", env);
-    if (!pkg[0]) {
-        FILE* f = fopen("/proc/self/cmdline", "re");
-        if (f) {
-            if (fread(pkg, 1, sizeof(pkg) - 1, f) > 0) {
-                pkg[sizeof(pkg) - 1] = 0;
-                for (size_t i = 0; i < sizeof(pkg); ++i) {
-                    if (pkg[i] == 0) { pkg[i] = 0; break; }
-                }
-            }
-            fclose(f);
-        }
-    }
-    for (const char* p : kPackages) {
-        if (pkg[0] && strcmp(pkg, p) == 0) {
-            LOGI("pf_start (payload mode) pkg=%s", pkg);
-            start_capture(p);
-            return;
-        }
-    }
-    LOGW("pf_start ignored: pkg=\"%s\" not targeted", pkg[0] ? pkg : "(unknown)");
-}
+// [B.5] F-20：删除无调用者的导出入口 `pf_start()`。
+//   验证依据（全仓库检索）：
+//     * boot_x86_64.cpp 只用 `Runtime.load0` → arm64 payload 的 **constructor**（`pf_payload_ctor`）自启动；
+//     * 没有任何生产代码调用 `pf_start`；仅 dev 测试 `jni/bridgetest.cpp` 把它当作符号名字符串使用；
+//     * `zygisk_module_entry` 才是 Zygisk 正式入口，与 `pf_start` 无关。
+//   删除后不再导出该符号（导出表减一），加载时序与线程启动时机**零改动**。
 
 REGISTER_ZYGISK_MODULE(Module)

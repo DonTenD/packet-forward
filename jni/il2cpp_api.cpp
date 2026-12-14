@@ -5,6 +5,9 @@
 
 namespace pf {
 bool Il2CppApi::load(void* h, void* base_hint) {
+    // 可重复调用：先清空上一次的结果。否则“上次全成功、本次缺符号”时残留指针会让
+    // ready() 假阳性，进而在解析路径上调用空指针。
+    *this = Il2CppApi{};
     handle = h;
     if (base_hint) base = base_hint;
 #define PF_SYM(name)                                             \

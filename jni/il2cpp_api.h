@@ -22,10 +22,18 @@ struct Il2CppApi {
     uint32_t array_header = 0;   // 装载时验证过的数组对象头大小（0 = 不可用）
 
     bool load(void* libil2cpp_handle, void* base_hint = nullptr);
-    // ready 必须包含数组头相关能力：否则会把对象头当 payload 送出
+    // ready() 必须覆盖「解析路径 / 数组路径会**无条件解引用**」的全部符号。
+    //   必需（无条件调用）：domain_get、thread_attach、class_from_name、
+    //                      class_get_method_from_name、assembly_get_image、
+    //                      array_length、array_object_header_size（+ 已通过 ABI 校验的 array_header）
+    //   可选（resolve.cpp 内已显式判空，不纳入，避免把可用设备误判成 not ready）：
+    //                      domain_assembly_open、domain_get_assemblies、
+    //                      method_get_param_count、image_get_name
+    // 任一必需符号缺失 → ready()==false → main 直接放弃（不进入解析，也绝不会调用空指针）。
     bool ready() const {
-        return domain_get && class_from_name && class_get_method_from_name &&
-               array_length && array_object_header_size && array_header != 0;
+        return domain_get && thread_attach && class_from_name && class_get_method_from_name &&
+               assembly_get_image && array_length && array_object_header_size &&
+               array_header == kArrayHeaderExpected;
     }
 };
 

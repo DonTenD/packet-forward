@@ -33,7 +33,9 @@ constexpr const char* http_outcome_name(HttpOutcome o) {
 struct HttpResult {
     HttpOutcome outcome = HttpOutcome::connect_failed;
     int status = 0;         // 仅 outcome==ok 时有意义
-    size_t bytes_sent = 0;  // 已发出的 body 字节数（不含头部）
+    // 已成功交给内核的**完整 HTTP 请求字节数**（请求头 + 正文）。
+    // 失败时用于投递分类：0 表示连请求头都没发出（可证明未送达）；>0 表示服务端可能已收到。
+    size_t bytes_sent = 0;
 };
 
 // POST 并将"状态行"解析为 3 位状态码；只读状态行，不读 body。
