@@ -20,7 +20,6 @@
 #include <string>
 
 #include "array_check.h"
-#include "base_diag.h"   // A2 诊断（PF_DIAG_BASE_SELECT=0 时全为空实现）
 #include "config.h"
 #include "forward/frame.hpp"
 #include "forward/delivery.h"
@@ -165,14 +164,6 @@ static void flog(const char* fmt, ...) {
     fputc('\n', g_logf);
     fflush(g_logf);
 }
-
-#if PF_DIAG_BASE_SELECT
-// P1.9.2.12：A2 诊断行镜像写盘（防 logd 按 UID 淘汰整段启动日志）。
-//   仅做一次 fprintf+fflush 的追加写，不解析内容、不改变任何判定。
-static void diag_line_to_pflog(const char* line, size_t /*len*/) {
-    flog("%s", line ? line : "");
-}
-#endif
 
 // 每个方向一个生产者序号（多生产者时用 fetch_add 保证唯一/单调）
 static std::atomic<uint32_t> g_push_seq[2];
@@ -339,11 +330,6 @@ struct MapSpan {
     uintptr_t offset;
     char perms[5];
     char path[160];
-#if PF_DIAG_BASE_SELECT
-    // A2 诊断：本行在 /proc/self/maps 里的起始字节偏移（仅用于回读**原始行**，
-    //   不参与解析/筛选；0 表示不可用）。
-    uint64_t line_start;
-#endif
 };
 
 static bool maps_next(FILE* f, MapSpan* out) {
@@ -360,18 +346,6 @@ static bool maps_next(FILE* f, MapSpan* out) {
         memcpy(out->perms, perms, 5);
         out->path[0] = 0;
         if (n >= 5) { strncpy(out->path, path, sizeof(out->path) - 1); out->path[sizeof(out->path) - 1] = 0; }
-#if PF_DIAG_BASE_SELECT
-        // 只记录偏移（每行一次 ftell，不复制文本）；完整行由调用方在**验收候选**上回读。
-        out->line_start = 0;
-        {
-            const size_t n_line = strlen(line);
-            const long end = ftell(f);
-            if (end >= 0 && n_line > 0 && line[n_line - 1] == '\n' &&
-                static_cast<unsigned long>(end) >= n_line) {
-                out->line_start = static_cast<uint64_t>(end) - static_cast<uint64_t>(n_line);
-            }
-        }
-#endif
         return true;
     }
     return false;
@@ -412,69 +386,31 @@ static void* il2cpp_base_from_maps() {
     if (!f) return nullptr;
     MapSpan m;
     void* base = nullptr;
-#if PF_DIAG_BASE_SELECT
-    unsigned long diag_ord = 0;   // 当前 maps 行号（1-based），与主机重放编号一一对应
-    #define DIAG_REJ(st) pf::diag::note_reject(pf::diag::RejectStage::st, diag_ord)
-#else
-    #define DIAG_REJ(st) do { } while (0)
-#endif
     while (maps_next(f, &m)) {
-#if PF_DIAG_BASE_SELECT
-        ++diag_ord;
-#endif
-        if (m.offset != 0) { DIAG_REJ(offset); continue; }
-        if (!strstr(m.path, "libil2cpp.so")) { DIAG_REJ(path); continue; }
+        if (m.offset != 0) continue;
+        if (!strstr(m.path, "libil2cpp.so")) continue;
         // [B.5] F-27：读 ELF magic 前先确认该映射**可读**且至少 4 字节，
         //   避免在不可读/极小映射上取指（SIGSEGV）。不可读则跳过，继续找下一个映射。
-        if (m.perms[0] != 'r') { DIAG_REJ(perms); continue; }
-        if (m.end <= m.begin || (m.end - m.begin) < 4) { DIAG_REJ(size); continue; }
+        if (m.perms[0] != 'r') continue;
+        if (m.end <= m.begin || (m.end - m.begin) < 4) continue;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(m.begin);
         if (p[0] == 0x7f && p[1] == 'E' && p[2] == 'L' && p[3] == 'F') {
-#if PF_DIAG_BASE_SELECT
-            // 诊断：复用**同一次**读的 4 字节；原始行从同一 FILE* 回读（≤8 次，预算有界）。
-            {
-                unsigned char b4[4] = {p[0], p[1], p[2], p[3]};
-                char raw[512];
-                bool stale = false;
-                pf::diag::MapIdent id = pf::diag::make_ident(m.begin, m.end, m.offset, m.perms, 0, 0, 0, m.path);
-                const bool have =
-                    pf::diag::read_line_at(f, m.line_start, raw, sizeof(raw));
-                if (have) pf::diag::fill_from_line(&id, raw, &stale);
-                pf::diag::note_final_candidate(diag_ord, id, have ? raw : nullptr, stale, b4, true);
-            }
-#endif
             base = reinterpret_cast<void*>(m.begin);
             break;
         }
-#if PF_DIAG_BASE_SELECT
-        else {
-            // 只记录：四个谓词全过、但 magic 不是 ELF（让 A2 能区分“无候选”与“有候选但 magic 不符”）
-            unsigned char b4[4] = {p[0], p[1], p[2], p[3]};
-            char raw[512];
-            bool stale = false;
-            pf::diag::MapIdent id = pf::diag::make_ident(m.begin, m.end, m.offset, m.perms, 0, 0, 0, m.path);
-            const bool have = pf::diag::read_line_at(f, m.line_start, raw, sizeof(raw));
-            if (have) pf::diag::fill_from_line(&id, raw, &stale);
-            pf::diag::note_final_candidate(diag_ord, id, have ? raw : nullptr, stale, b4, false);
-        }
-#endif
     }
     fclose(f);
-#undef DIAG_REJ
     return base;
 }
 
 static int phdr_cb(struct dl_phdr_info* info, size_t, void*) {
-    pf::diag::note_phdr_entry(info->dlpi_name);   // A2 诊断：每条 entry 计数（空实现于关闭态）
     if (!info->dlpi_name || !strstr(info->dlpi_name, "libil2cpp.so")) return 0;
-    pf::diag::note_phdr_registered(info->dlpi_name);
     g_il2cpp_base = reinterpret_cast<void*>(info->dlpi_addr);
     strncpy(g_il2cpp_path, info->dlpi_name, sizeof(g_il2cpp_path) - 1);
     return 1;
 }
 
 void* open_il2cpp() {
-    pf::diag::reset_selection();   // A2 诊断：每轮重试重新开始（已选中则不改写）
     g_il2cpp_base = nullptr;
     g_il2cpp_path[0] = 0;
     dl_iterate_phdr(phdr_cb, nullptr);
@@ -487,11 +423,8 @@ void* open_il2cpp() {
             strncpy(g_il2cpp_path, "(from /proc/self/maps)", sizeof(g_il2cpp_path) - 1);
             LOGW("il2cpp base from /proc/self/maps=%p (dl_iterate_phdr miss)", b);
         }
-    } else {
-        pf::diag::note_selected_from_phdr(g_il2cpp_path, reinterpret_cast<uintptr_t>(g_il2cpp_base));
     }
     if (!g_il2cpp_base) return nullptr;
-    pf::diag::seal_selection();   // A2 诊断：已确定基址，后续不再重置记录
     LOGI("il2cpp base=%p path=%s", g_il2cpp_base, g_il2cpp_path);
     return g_il2cpp_base;
 }
@@ -517,10 +450,6 @@ void* capture_thread(void*) {
     LOGI("start pkg=%s notifier=%s protocol=%s", g_pkg, g_cfg.notifier, g_cfg.protocol);
     flog("start notifier=%s protocol=%s req=%d rsp=%d", g_cfg.notifier, g_cfg.protocol,
          g_cfg.requests ? 1 : 0, g_cfg.responses ? 1 : 0);
-#if PF_DIAG_BASE_SELECT
-    // 安装 A2 镜像写盘器（pf.log 与 logcat 同时留痕；此后 open_il2cpp 的诊断行落盘）
-    pf::diag::set_line_sink(&diag_line_to_pflog);
-#endif
 
     void* h = nullptr;
     for (int i = 0; i < 900 && !h; ++i) {           // 最多等 180s libil2cpp 加载

@@ -1,5 +1,4 @@
 #include "elf_sym.h"
-#include "base_diag.h"   // A2 诊断（PF_DIAG_BASE_SELECT=0 时全为空实现）
 #include "log.h"
 #include <cstdio>
 #include <cstring>
@@ -62,24 +61,11 @@ bool fully_mapped(const View& v, uintptr_t ptr, size_t len, uint32_t need_flags 
 //   代价：每次 build_view 多读一遍 /proc/self/maps（启动期 11 个符号 + 1 次 exec range）。
 // ---------------------------------------------------------------------------
 #ifndef PF_TEST_RANGE_PROVIDER
-// 唯一实现：既保持原有契约（2 参调用即原行为），又在诊断开启时带出**同一次扫描**
-// 匹配到的映射身份 —— 因此使用阶段**不需要任何额外 maps 扫描**（P1.9.2.8 §2.2）。
-// `out_ident`/`out_opened` 在生产构建中恒为 nullptr（诊断关闭时整段被优化掉）。
-static bool range_readable_impl(uintptr_t addr, size_t len, pf::diag::MapIdent* out_ident,
-                                bool* out_opened) {
-#if PF_DIAG_BASE_SELECT
-    if (out_opened) *out_opened = false;
-#else
-    (void)out_ident;
-    (void)out_opened;
-#endif
+bool maps_range_readable(uintptr_t addr, size_t len) {
     if (len == 0) return false;
     if (addr > UINTPTR_MAX - len) return false;              // 区间回绕
     FILE* f = fopen("/proc/self/maps", "re");
     if (!f) return false;
-#if PF_DIAG_BASE_SELECT
-    if (out_opened) *out_opened = true;                      // 区分 maps_unreadable / range_unreadable
-#endif
     char line[512];
     bool ok = false;
     while (fgets(line, sizeof(line), f)) {
@@ -90,34 +76,10 @@ static bool range_readable_impl(uintptr_t addr, size_t len, pf::diag::MapIdent* 
         const uintptr_t mb = static_cast<uintptr_t>(b);
         const uintptr_t me = static_cast<uintptr_t>(e);
         if (mb >= me) continue;
-        if (addr >= mb && addr + len <= me) {
-            ok = true;
-#if PF_DIAG_BASE_SELECT
-            if (out_ident) {
-                // 诊断专用**第二次**解析取 dev/inode/offset/path；上面的 `!= 3` 判定逐字未动。
-                unsigned long long b2 = 0, e2 = 0, off2 = 0, ino2 = 0;
-                unsigned dm = 0, dn = 0;
-                char perms2[5] = {0};
-                char path2[160] = {0};
-                const int n2 = sscanf(line, "%llx-%llx %4s %llx %x:%x %llu %159s", &b2, &e2, perms2,
-                                      &off2, &dm, &dn, &ino2, path2);
-                if (n2 >= 7) {
-                    *out_ident = pf::diag::make_ident(static_cast<uintptr_t>(b2),
-                                                     static_cast<uintptr_t>(e2),
-                                                     static_cast<uintptr_t>(off2), perms2, dm, dn,
-                                                     ino2, path2);
-                }
-            }
-#endif
-            break;
-        }
+        if (addr >= mb && addr + len <= me) { ok = true; break; }
     }
     fclose(f);
     return ok;
-}
-
-[[maybe_unused]] bool maps_range_readable(uintptr_t addr, size_t len) {
-    return range_readable_impl(addr, len, nullptr, nullptr);
 }
 
 #define PF_RANGE_READABLE(a, l) maps_range_readable((a), (l))
@@ -126,68 +88,20 @@ static bool range_readable_impl(uintptr_t addr, size_t len, pf::diag::MapIdent* 
 // 生产构建不定义该宏 → 上面的真实 maps 实现生效。
 extern "C" int pf_test_range_readable(uintptr_t addr, size_t len);
 #define PF_RANGE_READABLE(a, l) (pf_test_range_readable((a), (l)) != 0)
-
-// 测试构建下，诊断所需的“匹配到的映射身份”由测试注入（生产构建从不设置 → nullptr）。
-#if PF_DIAG_BASE_SELECT
-static bool range_readable_impl(uintptr_t addr, size_t len, pf::diag::MapIdent* out_ident,
-                                bool* out_opened) {
-    const bool ok = PF_RANGE_READABLE(addr, len);
-#if PF_DIAG_BASE_SELECT
-    if (out_opened) *out_opened = pf::diag::test_maps_readable();
-    if (ok && out_ident) {
-        pf::diag::RangeIdentHook h = pf::diag::range_ident_hook();
-        if (h) h(addr, len, out_ident);
-    }
-#else
-    (void)out_ident;
-    (void)out_opened;
 #endif
-    return ok;
-}
-#endif  // PF_DIAG_BASE_SELECT
-#endif  // PF_TEST_RANGE_PROVIDER
-
 
 bool build_view(void* base, View& v) {
     // [B.6.1] F-26 步骤 1：先证明 ELF header（含 e_phoff 字段本身）可读，
     //   否则下面读 eh->e_phoff 就可能直接越界（即使 base 首字节刚好可读）。
-#if PF_DIAG_BASE_SELECT
-    // A2 诊断：复用**同一次** maps 扫描带出匹配到的映射身份（不新增扫描）。
-    pf::diag::MapIdent d_id{};
-    bool d_maps_opened = true;
-    #define DIAG_RANGE(a, l) range_readable_impl((a), (l), &d_id, &d_maps_opened)
-    #define DIAG_VIEW(code) pf::diag::note_view(reinterpret_cast<uintptr_t>(base), (code), d_id.valid ? &d_id : nullptr)
-#else
-    #define DIAG_RANGE(a, l) PF_RANGE_READABLE((a), (l))
-    #define DIAG_VIEW(code) do { } while (0)
-#endif
-    if (!base) {
-        DIAG_VIEW(pf::diag::ViewCode::base_null);
-        set_status(ElfStatus::bad_header);
-        return false;
-    }
+    if (!base) { set_status(ElfStatus::bad_header); return false; }
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
-    if (!DIAG_RANGE(base_addr, sizeof(Elf64_Ehdr))) {
-        DIAG_VIEW(d_maps_opened ? pf::diag::ViewCode::range_unreadable
-                                : pf::diag::ViewCode::maps_unreadable);
+    if (!PF_RANGE_READABLE(base_addr, sizeof(Elf64_Ehdr))) {
         set_status(ElfStatus::bad_header);
         return false;
     }
     auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
     if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
         eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum <= 0 || eh->e_phnum > kMaxPhnum) {
-#if PF_DIAG_BASE_SELECT
-        // 仅赋标签：上面的门控条件表达式**逐字未改**（下面这个 if 只用于区分原因）。
-        pf::diag::ViewCode d_code = pf::diag::ViewCode::magic_mismatch;
-        if (eh->e_ident[EI_MAG0] == ELFMAG0) {
-            d_code = (eh->e_ident[EI_CLASS] != ELFCLASS64)
-                         ? pf::diag::ViewCode::class_mismatch
-                         : (eh->e_phentsize != sizeof(Elf64_Phdr)
-                                ? pf::diag::ViewCode::phentsize_mismatch
-                                : pf::diag::ViewCode::phnum_out_of_range);
-        }
-        DIAG_VIEW(d_code);
-#endif
         set_status(ElfStatus::bad_header);
         return false;
     }
@@ -201,31 +115,14 @@ bool build_view(void* base, View& v) {
         phsize > static_cast<unsigned long long>(UINTPTR_MAX) ||
         static_cast<unsigned long long>(base_addr) >
             static_cast<unsigned long long>(UINTPTR_MAX) - phoff) {
-        DIAG_VIEW(pf::diag::ViewCode::phoff_overflow);
         set_status(ElfStatus::bad_header);          // 加法/乘法越界
         return false;
     }
     const uintptr_t pht = base_addr + static_cast<uintptr_t>(phoff);
-    if (!DIAG_RANGE(pht, static_cast<size_t>(phsize))) {
-        DIAG_VIEW(d_maps_opened ? pf::diag::ViewCode::phdr_unreadable
-                                : pf::diag::ViewCode::maps_unreadable);
+    if (!PF_RANGE_READABLE(pht, static_cast<size_t>(phsize))) {
         set_status(ElfStatus::bad_header);          // 表落在不可读/不完整映射
         return false;
     }
-#if PF_DIAG_BASE_SELECT
-    {
-        // 门控已全部通过：只**记录**（不参与判定）endianness / machine / version / "ELF" 尾部。
-        // 与 <elf.h> 宏取值等价；不用宏是因为主机测试替身头不含这些名字（与 STT_* 同理）。
-        pf::diag::ViewCode d_code = pf::diag::ViewCode::ok;
-        if (eh->e_ident[5] != 1) d_code = pf::diag::ViewCode::endian_mismatch;              // EI_DATA=5, ELFDATA2LSB=1
-        else if (eh->e_machine != 0xb7) d_code = pf::diag::ViewCode::machine_mismatch;     // EM_AARCH64
-        else if (eh->e_ident[6] != 1 || eh->e_version != 1)                                // EI_VERSION / EV_CURRENT
-            d_code = pf::diag::ViewCode::version_mismatch;
-        else if (!(eh->e_ident[1] == 'E' && eh->e_ident[2] == 'L' && eh->e_ident[3] == 'F'))
-            d_code = pf::diag::ViewCode::ident_tail_mismatch;
-        DIAG_VIEW(d_code);
-    }
-#endif
     v.base = base;
     v.ph = reinterpret_cast<const Elf64_Phdr*>(pht);
     v.phnum = eh->e_phnum;
@@ -274,9 +171,6 @@ bool build_view(void* base, View& v) {
     if (!fully_mapped(v, v.strtab, v.strsz)) { set_status(ElfStatus::out_of_range); return false; }
     return true;
 }
-
-#undef DIAG_RANGE
-#undef DIAG_VIEW
 
 inline const char* str_at(const View& v, uint32_t off) {
     if (off >= v.strsz) return nullptr;
@@ -432,7 +326,6 @@ ElfStatus elf_last_status() { return g_status; }
 
 void* elf_lookup_symbol(void* base, const char* name) {
     set_status(ElfStatus::ok);
-    pf::diag::begin_lookup(name);   // A2 诊断：仅记录当前符号名（空实现于关闭态）
     View v;
     if (!build_view(base, v)) {
         LOGW("elf: view failed status=%d", static_cast<int>(g_status));
