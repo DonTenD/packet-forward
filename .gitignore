@@ -10,17 +10,29 @@
 # Release artifacts are frozen outside Git by SHA-256
 /*.zip
 
-# Not part of the public repository (tests, dev tools, test data)
-/tests/
-/tools/
+# ---- Test & dev assets: runtime artifacts stay ignored, sources are tracked ----
+# Git cannot re-include a file whose parent directory is excluded. So: exclude
+# every entry under tests/, re-admit the directories, then whitelist source
+# extensions. Runtime-artifact rules MUST come after the whitelist below.
+/tests/**/*
+!/tests/**/
+!/tests/**/*.cpp
+!/tests/**/*.h
+!/tests/**/*.mjs
+!/tests/**/*.sh
+!/tests/webui/.gitignore
+# Runtime data / logs / sandboxes (kept after the whitelist so they win)
+/tests/**/*.log
+/tests/**/*.txt
+/tests/q051_e2e/**
+/tests/**/.sandbox*/
 
-# Test programs live under jni/ for ndk-build, but are not public source.
-/jni/hooktest.cpp
-/jni/queuetest.cpp
-/jni/elftest.cpp
-/jni/httptest.cpp
-/jni/cfgtest.cpp
-/jni/bridgetest.cpp
+# tools: whitelist read-only tooling; deploy.sh stays ignored until F-03 is fixed
+/tools/**/*
+!/tools/**/
+!/tools/receiver.mjs
+!/tools/verify-readonly.sh
+/tools/deploy.sh
 
 # Reference-only third-party header; not required to build the module.
 /jni/third_party_dobby.h.ref
