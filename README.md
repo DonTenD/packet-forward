@@ -104,7 +104,7 @@ x86_64 模拟器（两段式）：
 - 已生效的那一侧 Hook **不卸载**：入口补丁与 trampoline 保留，回调仍先调用 `orig()` 并原样返回，对游戏行为无影响（仅不再复制/入队）。
 - `installed_degraded` 一律按 `degraded` 上报；`degraded` 优先级高于 `partial`；两者互斥。
 
-> **版本边界（重要）**：上述门禁属于**未发布的后续修复源码基线**（工作区 commit `ccd8d4bc2300e19f093fcb5546fca0d29a54d10c`），**不在**已正式发布的 **v0.1.4**（ZIP `caf81f94…` / ARM64 `e9dc0a88…`）中。正式 v0.1.4 在“部分安装”时仍会按旧逻辑开启转发并输出 `protection=ok` + `ready (live=1)` —— 这是已确认缺陷 **F-01**，修复转入后续版本（规划 `0.1.5` / `versionCode 6`）。身份与差异见 `docs/STATUS.md`。
+> **版本边界（重要）**：上述门禁属于 **v0.1.5**（源码 `6a90dd9c6aa0adaee323886560cb75c31fab2529`，`0.1.5` / `versionCode 6`，tag `v0.1.5`，ZIP `80578213…`），**不在**已发布的 **v0.1.4**（ZIP `caf81f94…` / ARM64 `e9dc0a88…`）中。v0.1.4 在“部分安装”时仍会按旧逻辑开启转发并输出 `protection=ok` + `ready (live=1)` —— 这是已确认缺陷 **F-01**，已在 **v0.1.5** 修复（P1.2/P1.5/P1.9/P1.9.1 一并进入）。身份、限制与差异见 `docs/STATUS.md` 与 `docs/RELEASE_NOTE_0.1.5_DRAFT.md`。
 
 ### 3.3 只读自检（`verify`）
 
