@@ -50,6 +50,16 @@ struct HookInfo {
     uint32_t pages_touched = 0;  // 被加过写权限的页数（恒 1；XOM 临时加读不计入）
     bool restore_ok = false;     // 目标页是否成功还原为原始权限
     int32_t tramp_delta_kb = 0;  // stub/trampoline 页相对目标的距离（KB）
+
+    // [P1.5] no_trampoline_range 失败诊断（仅记录数值，不涉 payload）。
+    //   仅在 allocate_near 结束时写入一次，不在逐页循环内打印。
+    uintptr_t tramp_search_target = 0;     // 目标函数地址
+    uint32_t tramp_search_page_size = 0;   // 系统页大小
+    uintptr_t tramp_search_lo = 0;         // 搜索下界（page_base - kMaxDelta）
+    uintptr_t tramp_search_hi = 0;         // 搜索上界（page_base + kMaxDelta）
+    int32_t tramp_tries_pass1 = 0;         // 段1（mmap hint）尝试次数
+    int32_t tramp_tries_pass2 = 0;         // 段2（MAP_FIXED_NOREPLACE）尝试次数
+
     char err[96] = {0};
 };
 // 最近一次 hook_install 的结果。**不是**线程安全的：安装由单线程顺序执行（既有契约）。

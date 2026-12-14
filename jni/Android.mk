@@ -8,10 +8,17 @@ ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
 
 include $(CLEAR_VARS)
 LOCAL_MODULE    := pf
-LOCAL_SRC_FILES := main_zygisk.cpp il2cpp_api.cpp resolve.cpp hook_engine.cpp elf_sym.cpp forward/http.cpp
+LOCAL_SRC_FILES := main_zygisk.cpp il2cpp_api.cpp resolve.cpp hook_engine.cpp elf_sym.cpp \
+                   base_diag.cpp forward/http.cpp
 LOCAL_C_INCLUDES := $(LOCAL_PATH) $(LOCAL_PATH)/forward
 LOCAL_LDLIBS    := -llog -landroid
 LOCAL_LDFLAGS   := -Wl,-z,max-page-size=16384
+# A2 运行时映射诊断（P1.9.2.8）：默认关闭。
+#   打开：ndk-build PF_DIAG=1  （仅用于取证构建，不得进发布包）
+#   关闭时 base_diag.cpp 为空 TU，ARM64 代码尺寸与行为与未引入时一致。
+ifdef PF_DIAG
+LOCAL_CPPFLAGS  += -DPF_DIAG_BASE_SELECT=1
+endif
 include $(BUILD_SHARED_LIBRARY)
 
 endif  # arm64-v8a

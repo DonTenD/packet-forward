@@ -17,7 +17,15 @@ void* find_method_pointer(Il2CppApi& api, const char* assembly, const char* ns, 
                           const char* name, int argc) {
     void* domain = api.domain_get();
     if (!domain) { LOGW("il2cpp domain not ready"); return nullptr; }
-    api.thread_attach(domain);
+
+    // [P1.9 / FIX-1] thread_attach 返回 Il2CppThread*，失败/无句柄时返回 null。
+    //   本线程未附着时后续所有 IL2CPP 调用（assembly_get_image / class_from_name / …）
+    //   的线程上下文都不可信，因此失败必须 **立即 fail-closed**，不得继续调用。
+    //   真实签名：void* (*thread_attach)(void*)，见 il2cpp_api.h:19。
+    if (!api.thread_attach || !api.thread_attach(domain)) {
+        LOGW("il2cpp thread_attach failed; skip resolve for %s", name ? name : "?");
+        return nullptr;
+    }
 
     if (assembly && api.domain_assembly_open) {
         void* asm_ = api.domain_assembly_open(domain, assembly);

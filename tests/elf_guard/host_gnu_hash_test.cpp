@@ -83,6 +83,8 @@ void* build(void* base, const Opts& o) {
 
     auto* sym = reinterpret_cast<Elf64_Sym*>(reinterpret_cast<uint8_t*>(base) + kDynsym);
     sym[1].st_name = 1;
+    sym[1].st_info = 2;   // STT_FUNC（P1.2：symbol_value 现校验符号类型）
+    sym[1].st_size = 4;   // 1 条指令（P1.2：现校验完整 st_size 区间）
     sym[1].st_shndx = 1;
     sym[1].st_value = (o.corrupt == C_STVAL) ? 0x9000 : kCode;
 

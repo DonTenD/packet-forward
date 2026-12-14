@@ -115,6 +115,8 @@ static void build(uint8_t* base, const Opts& o) {
     memcpy(base + kDynstr, strtab, sizeof(strtab));
     auto* sym = reinterpret_cast<Elf64_Sym*>(base + kDynsym);
     sym[1].st_name = 1;
+    sym[1].st_info = 2;   // STT_FUNC（P1.2）
+    sym[1].st_size = 4;   // 1 条指令（P1.2）
     sym[1].st_shndx = 1;
     sym[1].st_value = kCode;
 

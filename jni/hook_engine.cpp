@@ -404,7 +404,17 @@ struct TrampolinePage {
     // 步骤 5：在 target 的 ±128 MiB 内分配一页（入口 B 的 imm26 只能跳这么远）。
     //   libil2cpp 自己就占 ~132MB，普通 mmap(hint) 经常落不进范围，
     //   再用 MAP_FIXED_NOREPLACE 做页级扫描兜底。
+    //
+    // [P1.5 / FIX-A] 段 2 的搜索步长由固定 64 KiB 改为 **page_size**。
+    //   原因（P1.4）：实测目标 ±128 MiB 窗口内 99.77% 已被映射（空闲仅 ~0.6 MB），
+    //   64 KiB 步长会系统性跳过「未被覆盖的 16 KiB 页」，导致偶发 no_trampoline_range。
+    //   安全边界**未放宽**：kMaxDelta / in_range() / MAP_FIXED_NOREPLACE / 权限策略均不变。
     bool allocate_near(uintptr_t target, size_t page_size) {
+        // page_size 必须是 2 的幂，否则下面的掩码与步进都不成立（调用方已校验非 0，这里再兜底）。
+        if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+            set_err("bad page size");
+            return false;
+        }
         const uintptr_t page_base = target & ~(static_cast<uintptr_t>(page_size) - 1);
         const intptr_t kMaxDelta = 128 * 1024 * 1024 - static_cast<intptr_t>(page_size);
 
@@ -413,10 +423,13 @@ struct TrampolinePage {
             return diff > -kMaxDelta && diff < kMaxDelta && (diff & 3) == 0;
         };
 
+        int pass1_tries = 0, pass2_tries = 0;
+
         for (int i = 1; i <= 64 && base == MAP_FAILED; ++i) {
             const intptr_t delta = static_cast<intptr_t>(i) * 2 * 1024 * 1024;
             for (int sign = -1; sign <= 1 && base == MAP_FAILED; sign += 2) {
                 if (sign < 0 && static_cast<intptr_t>(page_base) < delta) continue;
+                ++pass1_tries;
                 void* hint = reinterpret_cast<void*>(static_cast<intptr_t>(page_base) + sign * delta);
                 void* p = mmap(hint, page_size, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -428,9 +441,12 @@ struct TrampolinePage {
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+        // [P1.5 / FIX-A] off 步进 = page_size（而非 64 KiB），每页都试；
+        //   want 始终页对齐（page_base 己对齐，off 为 page_size 整数倍）。
         for (intptr_t off = static_cast<intptr_t>(page_size);
-             base == MAP_FAILED && off <= kMaxDelta; off += 64 * 1024) {
+             base == MAP_FAILED && off <= kMaxDelta; off += static_cast<intptr_t>(page_size)) {
             for (int sign = -1; sign <= 1 && base == MAP_FAILED; sign += 2) {
+                ++pass2_tries;
                 const intptr_t want = static_cast<intptr_t>(page_base) + sign * off;
                 if (want <= 0) continue;
                 void* p = mmap(reinterpret_cast<void*>(want), page_size, PROT_READ | PROT_WRITE,
@@ -442,13 +458,19 @@ struct TrampolinePage {
                 if (in_range(p)) {
                     base = p;
                 } else {
-                    // 不可达：kMaxDelta = 128MiB - page，且 off 是 64KiB 步长的最大值仍
-                    // 满足 |want - target| < kMaxDelta、want 页对齐 ⇒ in_range 恒真。
-                    // 这里保留 munmap 只为“成功拿到页但不合范围”时也不泄漏。
+                    // 仍保留 munmap：万一未来 kMaxDelta/步长变更导致越界，也不泄漏。
                     munmap(p, page_size);
                 }
             }
         }
+        // [P1.5] 失败诊断（仅失败时记录一次，不在循环内打印）：不涉 payload。
+        g_info.tramp_search_target = target;
+        g_info.tramp_search_page_size = static_cast<uint32_t>(page_size);
+        g_info.tramp_search_lo = static_cast<uintptr_t>(static_cast<intptr_t>(page_base) - kMaxDelta);
+        g_info.tramp_search_hi = static_cast<uintptr_t>(static_cast<intptr_t>(page_base) + kMaxDelta);
+        g_info.tramp_tries_pass1 = pass1_tries;
+        g_info.tramp_tries_pass2 = pass2_tries;
+
         if (base == MAP_FAILED) {
             set_err("no trampoline within +/-128MB");
             return false;
